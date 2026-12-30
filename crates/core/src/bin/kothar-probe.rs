@@ -163,6 +163,11 @@ fn check_server(engines: &Path, models: &Path) -> Result<()> {
     let ids: Vec<String> = server.models()?.into_iter().map(|m| m.id).collect();
     ensure!(ids.len() >= 2, "this test needs two models, found {ids:?}");
     println!("ok   model server started with {} models", ids.len());
+    for id in &ids {
+        let known = models.join(format!("{id}.gguf")).exists() || models.join(id).is_dir();
+        ensure!(known, "{id} is listed but is not in the models folder");
+    }
+    println!("ok   only models from the chosen folder are listed");
     for id in [&ids[0], &ids[1], &ids[0]] {
         let t = Instant::now();
         server.load(id)?;

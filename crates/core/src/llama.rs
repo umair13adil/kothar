@@ -71,6 +71,9 @@ impl Llama {
             }
             // Through the environment, because other users can read arguments.
             c.env("LLAMA_API_KEY", &key)
+                // It also lists models other programs downloaded to the Hugging
+                // Face cache. A folder that does not exist keeps those out.
+                .env("LLAMA_CACHE", cfg.log.with_file_name("no-model-cache"))
                 .stdout(log.try_clone().map(Into::into).unwrap_or_else(|_| std::process::Stdio::null()))
                 .stderr(log);
         })?;

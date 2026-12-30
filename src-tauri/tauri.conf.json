@@ -14,7 +14,7 @@
     "targets": ["dmg", "nsis"],
     "icon": ["icons/icon.png", "icons/icon.icns", "icons/icon.ico"],
     "resources": { "engines/": "engines/" },
-    "macOS": { "minimumSystemVersion": "15.0" },
+    "macOS": { "minimumSystemVersion": "15.0", "signingIdentity": "-", "hardenedRuntime": false },
     "windows": { "nsis": { "installMode": "currentUser" } }
   }
 }

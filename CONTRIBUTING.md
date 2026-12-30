@@ -12,6 +12,8 @@ npx @tauri-apps/cli@2 dev              # run the app
 npx @tauri-apps/cli@2 build            # build the installer
 ```
 
+If the Mac build stops with "AppleEvent timed out", Finder did not answer. Run the build with `CI=true` in front, which skips arranging the installer window.
+
 Supported: Macs with Apple silicon on macOS 15 or later, and 64-bit Windows. Commands need Windows 11 24H2 or later with recent updates. Linux works for development.
 
 To try it, put one or more `.gguf` model files in a folder, start the app, choose that folder, then choose a folder to work in.
