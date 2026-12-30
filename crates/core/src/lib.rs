@@ -1,0 +1,13 @@
+//! Kothar's core, with no window code: model sources, the agent connection,
+//! the file tools the agent is given, and the sandbox commands run in.
+
+pub mod agent;
+pub mod approvals;
+pub mod helper;
+pub mod llama;
+pub mod policy;
+pub mod process;
+pub mod sandbox;
+pub mod source;
+pub mod tools;
+pub mod undo;

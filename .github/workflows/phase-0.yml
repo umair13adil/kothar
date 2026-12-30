@@ -1,0 +1,79 @@
+name: Phase 0
+# Mac minutes count ten times and Windows minutes twice against a private
+# repository's free minutes, so this runs for pull requests only.
+on:
+  pull_request:
+    paths-ignore: ["**.md"]
+  workflow_dispatch:
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+permissions:
+  contents: read
+
+jobs:
+  check:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: Mac, os: macos-26 }
+          - { name: Windows, os: windows-2025 }
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: bash
+    env:
+      HF: https://huggingface.co
+      MODEL: granite-4.2-3b-Q4_K_M
+    steps:
+      - uses: actions/checkout@v7
+      - uses: Swatinem/rust-cache@v2
+      - name: Get llama.cpp and goose
+        run: python scripts/fetch_engines.py
+      - uses: actions/cache@v6
+        with:
+          path: models
+          key: models-1
+          enableCrossOsArchive: true
+      - name: Get two small models
+        run: |
+          mkdir -p models && cd models
+          [ -f $MODEL.gguf ] || curl -sSfL --retry 3 -o $MODEL.gguf $HF/ibm-granite/granite-4.2-3b-GGUF/resolve/main/$MODEL.gguf
+          [ -f stories15M-q4_0.gguf ] || curl -sSfL --retry 3 -o stories15M-q4_0.gguf $HF/ggml-org/models-moved/resolve/main/tinyllamas/stories15M-q4_0.gguf
+
+      - name: Build
+        run: cargo build --release -p kothar-core --bins --tests
+      - name: Unit tests
+        run: cargo test --release -p kothar-core
+
+      # Each check runs even if an earlier one failed: they answer different questions.
+      - name: "Question 1: model server starts, switches and stops"
+        if: ${{ !cancelled() }}
+        run: ./target/release/kothar-probe server src-tauri/engines models
+      - name: "Question 2: one prompt, one approved edit"
+        if: ${{ !cancelled() }}
+        timeout-minutes: 14
+        run: ./target/release/kothar-probe edit src-tauri/engines models $MODEL
+      - name: "Question 4: the sandbox holds"
+        if: ${{ !cancelled() }}
+        run: ./target/release/kothar-probe sandbox
+
+      - name: Build the installer
+        if: ${{ !cancelled() }}
+        run: npx --yes @tauri-apps/cli@2.13.1 build --ci
+      - name: Installer size and idle memory
+        if: ${{ !cancelled() }}
+        run: |
+          python -m pip install --quiet --break-system-packages psutil
+          python scripts/measure.py
+      - uses: actions/upload-artifact@v7
+        if: ${{ !cancelled() }}
+        with:
+          name: Kothar-${{ matrix.name }}
+          path: |
+            target/release/bundle/dmg/*.dmg
+            target/release/bundle/nsis/*.exe
+          retention-days: 14

@@ -1,0 +1,360 @@
+//! The agent, over the Agent Client Protocol (JSON-RPC, one message a line).
+//! goose is the default. Another agent that speaks ACP only needs a different
+//! command in [`Agent::start`].
+
+use crate::approvals::Approvals;
+use crate::policy::{decide, Decision, Proposal};
+use crate::process::hide_console;
+use crate::source::Endpoint;
+use crate::undo::Undo;
+use anyhow::{bail, Context, Result};
+use serde_json::{json, Value};
+use std::collections::HashMap;
+use std::io::{BufRead, BufReader, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{channel, Sender};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+pub struct AgentConfig {
+    /// A Kothar executable, started by goose as the file tools.
+    pub helper: PathBuf,
+    pub goose: PathBuf,
+    /// Settings, sessions and logs of this agent. Not the user's own goose.
+    pub home: PathBuf,
+    pub folder: PathBuf,
+    pub endpoint: Endpoint,
+    pub model: String,
+    pub context: u32,
+    /// Off for models that cannot use tools. Then the agent only chats.
+    pub tools: bool,
+}
+
+#[derive(Clone, Debug, serde::Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum Event {
+    Text { text: String },
+    /// A tool the agent used, for the activity line.
+    Tool { name: String, args: Value },
+    /// Needs an answer through [`Agent::answer`].
+    Ask { id: u64, proposal: Proposal },
+}
+
+struct Waiting {
+    rpc_id: Value,
+    tool: String,
+    args: Value,
+    proposal: Proposal,
+}
+
+struct Shared {
+    root: PathBuf,
+    approvals: Approvals,
+    stdin: Mutex<Option<ChildStdin>>,
+    replies: Mutex<HashMap<u64, Sender<Result<Value>>>>,
+    asks: Mutex<HashMap<u64, Waiting>>,
+    /// Tool call id to tool name. The question itself has only a title.
+    names: Mutex<HashMap<String, String>>,
+    undo: Mutex<Undo>,
+    on_event: Box<dyn Fn(Event) + Send + Sync>,
+}
+
+pub struct Agent {
+    shared: Arc<Shared>,
+    child: Mutex<Child>,
+    next: AtomicU64,
+    session: String,
+}
+
+const SYSTEM_PROMPT: &str = "\
+You are Kothar, an assistant that works on files in one folder on the user's computer.
+
+- Do the work with your tools. Do not only describe it.
+- Paths are relative to the folder. List the files if you do not know their names, and read a file before you change it.
+- To change part of a file use edit_file. Use write_file only for a new file or a full rewrite.
+- Change only what the user asked for.
+- The user approves each change in the app, so do not ask for permission in text.
+- When you are done, say what you changed in one or two sentences.
+";
+
+/// goose ships more than twenty tools of its own. All are off: small models
+/// do better with few tools, and goose's file tools ignore the folder limit.
+const GOOSE_EXTENSIONS_OFF: &[&str] = &[
+    "developer", "analyze", "apps", "extensionmanager", "summon", "tom", "todo", "chatrecall",
+    "summarize", "code_execution", "scheduler",
+];
+
+fn write_goose_settings(home: &Path) -> Result<()> {
+    let config = home.join("config");
+    std::fs::create_dir_all(config.join("prompts"))?;
+    let mut yaml = String::from("extensions:\n");
+    for name in GOOSE_EXTENSIONS_OFF {
+        yaml += &format!(
+            "  {name}:\n    type: platform\n    name: {name}\n    description: \"\"\n    enabled: false\n"
+        );
+    }
+    std::fs::write(config.join("config.yaml"), yaml)?;
+    std::fs::write(config.join("prompts/system.md"), SYSTEM_PROMPT)?;
+    Ok(())
+}
+
+impl Agent {
+    pub fn start(cfg: &AgentConfig, on_event: impl Fn(Event) + Send + Sync + 'static) -> Result<Self> {
+        let root = crate::tools::canonical_root(&cfg.folder)?;
+        write_goose_settings(&cfg.home)?;
+        let approvals = Approvals::fresh(cfg.home.join("approvals"))?;
+        let log = std::fs::File::create(cfg.home.join("agent.log"))?;
+
+        let mut cmd = Command::new(&cfg.goose);
+        cmd.arg("acp").current_dir(&root);
+        for (name, _) in std::env::vars_os() {
+            let n = name.to_string_lossy();
+            if n.starts_with("GOOSE_") || n.starts_with("OPENAI_") {
+                cmd.env_remove(&name);
+            }
+        }
+        cmd.env("GOOSE_PATH_ROOT", &cfg.home)
+            .env("GOOSE_DISABLE_KEYRING", "true")
+            .env("GOOSE_TELEMETRY_OFF", "true")
+            .env("GOOSE_DISABLE_SESSION_NAMING", "true")
+            .env("GOOSE_MODE", "approve")
+            .env("GOOSE_PROVIDER", "openai")
+            .env("GOOSE_MODEL", &cfg.model)
+            .env("GOOSE_CONTEXT_LIMIT", cfg.context.to_string())
+            .env("OPENAI_BASE_URL", &cfg.endpoint.base_url)
+            .env("OPENAI_API_KEY", &cfg.endpoint.key)
+            .env("NO_PROXY", "127.0.0.1,localhost")
+            .env("no_proxy", "127.0.0.1,localhost")
+            // goose downloads a model list from models.dev on every start and has
+            // no switch for it. A proxy that is never there stops that and any
+            // other web request, while the local model server stays reachable.
+            .envs(["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"]
+                .map(|name| (name, "http://127.0.0.1:9")))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(log);
+        hide_console(&mut cmd);
+        let mut child = cmd
+            .spawn()
+            .with_context(|| format!("could not start {}", cfg.goose.display()))?;
+        let stdout = child.stdout.take().expect("piped");
+        let shared = Arc::new(Shared {
+            root: root.clone(),
+            approvals: approvals.clone(),
+            stdin: Mutex::new(child.stdin.take()),
+            replies: Default::default(),
+            asks: Default::default(),
+            names: Default::default(),
+            undo: Default::default(),
+            on_event: Box::new(on_event),
+        });
+        let reader = Arc::clone(&shared);
+        std::thread::spawn(move || {
+            for line in BufReader::new(stdout).lines().map_while(|l| l.ok()) {
+                if let Ok(msg) = serde_json::from_str(&line) {
+                    reader.handle(msg);
+                }
+            }
+            // Dropping the senders ends every call that still waits.
+            reader.replies.lock().unwrap().clear();
+        });
+
+        let mut agent = Self { shared, child: Mutex::new(child), next: AtomicU64::new(1), session: String::new() };
+        let short = Some(Duration::from_secs(60));
+        agent.request(
+            "initialize",
+            json!({ "protocolVersion": 1, "clientCapabilities": {},
+                    "clientInfo": { "name": "kothar", "version": env!("CARGO_PKG_VERSION") } }),
+            short,
+        )?;
+        let servers = if cfg.tools {
+            json!([{ "name": "kothar", "command": cfg.helper,
+                     "args": ["file-tools", root, approvals.0], "env": [] }])
+        } else {
+            json!([])
+        };
+        let session = agent.request("session/new", json!({ "cwd": root, "mcpServers": servers }), short)?;
+        agent.session = session["sessionId"].as_str().context("the agent gave no session")?.to_owned();
+        Ok(agent)
+    }
+
+    /// Sends one message and waits until the agent is done with it.
+    pub fn prompt(&self, text: &str) -> Result<String> {
+        *self.shared.undo.lock().unwrap() = Undo::default();
+        let r = self.request(
+            "session/prompt",
+            json!({ "sessionId": self.session, "prompt": [{ "type": "text", "text": text }] }),
+            None,
+        )?;
+        Ok(r["stopReason"].as_str().unwrap_or("").to_owned())
+    }
+
+    pub fn cancel(&self) -> Result<()> {
+        // ACP: every open question must be answered as cancelled.
+        let open: Vec<_> = self.shared.asks.lock().unwrap().drain().collect();
+        for (_, w) in open {
+            self.shared.reply(&w.rpc_id, json!({ "outcome": { "outcome": "cancelled" } }))?;
+        }
+        self.shared.send(&json!({ "jsonrpc": "2.0", "method": "session/cancel",
+                                  "params": { "sessionId": self.session } }))
+    }
+
+    pub fn answer(&self, id: u64, allow: bool) -> Result<()> {
+        let Some(w) = self.shared.asks.lock().unwrap().remove(&id) else {
+            bail!("this question is no longer open")
+        };
+        if allow {
+            let changes: &[_] = match &w.proposal {
+                Proposal::Files { changes, .. } => changes,
+                Proposal::Command { .. } => &[],
+            };
+            let ready = (|| {
+                let mut undo = self.shared.undo.lock().unwrap();
+                for c in changes {
+                    undo.save(c.path.clone())?;
+                }
+                self.shared.approvals.record(&w.tool, &w.args, changes)
+            })();
+            if let Err(e) = ready {
+                self.shared.permission(&w.rpc_id, false)?;
+                return Err(e);
+            }
+        }
+        self.shared.permission(&w.rpc_id, allow)
+    }
+
+    /// Files changed by approved edits this turn. Commands are not covered.
+    pub fn undo_count(&self) -> usize {
+        self.shared.undo.lock().unwrap().len()
+    }
+
+    pub fn undo(&self) -> Result<usize> {
+        self.shared.undo.lock().unwrap().restore()
+    }
+
+    /// Stops the agent, also while it is working. Safe to call twice.
+    pub fn close(&self) {
+        // goose stops, and stops the file tools, when its input closes.
+        self.shared.stdin.lock().unwrap().take();
+        let mut child = self.child.lock().unwrap();
+        for _ in 0..30 {
+            if !matches!(child.try_wait(), Ok(None)) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+
+    fn request(&self, method: &str, params: Value, limit: Option<Duration>) -> Result<Value> {
+        let id = self.next.fetch_add(1, Ordering::Relaxed);
+        let (tx, rx) = channel();
+        self.shared.replies.lock().unwrap().insert(id, tx);
+        self.shared.send(&json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params }))?;
+        let got = match limit {
+            Some(d) => rx.recv_timeout(d).map_err(|e| anyhow::anyhow!("{method}: {e}")),
+            None => rx.recv().map_err(|_| anyhow::anyhow!("the agent stopped")),
+        };
+        got?
+    }
+}
+
+impl Drop for Agent {
+    fn drop(&mut self) {
+        self.close();
+    }
+}
+
+impl Shared {
+    fn send(&self, msg: &Value) -> Result<()> {
+        let mut stdin = self.stdin.lock().unwrap();
+        let out = stdin.as_mut().context("the agent stopped")?;
+        writeln!(out, "{msg}")?;
+        out.flush()?;
+        Ok(())
+    }
+
+    fn reply(&self, id: &Value, result: Value) -> Result<()> {
+        self.send(&json!({ "jsonrpc": "2.0", "id": id, "result": result }))
+    }
+
+    /// Always "once". The "always" options would let goose stop asking.
+    fn permission(&self, id: &Value, allow: bool) -> Result<()> {
+        let option = if allow { "allow_once" } else { "reject_once" };
+        self.reply(id, json!({ "outcome": { "outcome": "selected", "optionId": option } }))
+    }
+
+    fn handle(&self, msg: Value) {
+        match (msg["method"].as_str(), msg.get("id")) {
+            (Some("session/request_permission"), Some(id)) => self.on_permission(id, &msg["params"]),
+            (Some("session/update"), _) => self.on_update(&msg["params"]["update"]),
+            (Some(other), Some(id)) => {
+                let _ = self.send(&json!({ "jsonrpc": "2.0", "id": id,
+                    "error": { "code": -32601, "message": format!("{other} is not supported") } }));
+            }
+            (None, Some(id)) => {
+                let waiting = id.as_u64().and_then(|id| self.replies.lock().unwrap().remove(&id));
+                if let Some(tx) = waiting {
+                    let _ = tx.send(match msg.get("error") {
+                        Some(e) => Err(anyhow::anyhow!("agent: {}", describe(e))),
+                        None => Ok(msg["result"].clone()),
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn on_update(&self, u: &Value) {
+        match u["sessionUpdate"].as_str() {
+            Some("agent_message_chunk") => {
+                if let Some(t) = u["content"]["text"].as_str() {
+                    (self.on_event)(Event::Text { text: t.into() });
+                }
+            }
+            Some("tool_call") => {
+                let name = u["_meta"]["goose"]["toolCall"]["toolName"].as_str();
+                if let (Some(id), Some(name)) = (u["toolCallId"].as_str(), name) {
+                    self.names.lock().unwrap().insert(id.into(), name.into());
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn on_permission(&self, id: &Value, params: &Value) {
+        let args = params["toolCall"]["rawInput"].clone();
+        let id_text = params["toolCall"]["toolCallId"].as_str().unwrap_or("");
+        let full = self.names.lock().unwrap().remove(id_text).unwrap_or_default();
+        // Tools that are not Kothar's become "", which is refused.
+        let tool = full.strip_prefix("kothar__").unwrap_or("");
+        (self.on_event)(Event::Tool { name: full.clone(), args: args.clone() });
+        let allow = match decide(&self.root, tool, &args) {
+            Decision::Allow => true,
+            Decision::Refuse => false,
+            Decision::Ask(proposal) => {
+                static NEXT: AtomicU64 = AtomicU64::new(1);
+                let ask = NEXT.fetch_add(1, Ordering::Relaxed);
+                self.asks.lock().unwrap().insert(
+                    ask,
+                    Waiting { rpc_id: id.clone(), tool: tool.into(), args, proposal: proposal.clone() },
+                );
+                (self.on_event)(Event::Ask { id: ask, proposal });
+                return;
+            }
+        };
+        let _ = self.permission(id, allow);
+    }
+}
+
+fn describe(e: &Value) -> String {
+    let message = e["message"].as_str().unwrap_or("unknown error");
+    match &e["data"] {
+        Value::Null => message.into(),
+        data => format!("{message}: {data}"),
+    }
+}
+
