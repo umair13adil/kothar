@@ -89,7 +89,7 @@ A craftsman does not forge his own hammer every morning. Kothar builds on open w
 
 It is early, which is the best time to shape a workshop. Open an issue and tell us about the job you wish your computer could just do. If you write skills, test models or care about safe agents, there is a bench with your name on it.
 
-Kothar is planned as open source under the Apache-2.0 licence. The licence file will be added before the first release.
+Kothar is licensed under the [Apache License 2.0](LICENSE).
 
 ---
 
