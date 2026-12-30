@@ -28,6 +28,7 @@ button, select, input { font: inherit; color: inherit; border: 0; border-radius:
 button, select { padding: 0 20px; font-weight: 600; cursor: pointer; background: var(--main); color: var(--on-main); }
 button:disabled { opacity: 0.5; cursor: default; }
 :focus-visible { outline: 3px solid var(--main); outline-offset: 2px; }
+select { appearance: none; }
 .soft, select { background: var(--surface); color: var(--ink); }
 main { flex: 1; overflow-y: auto; width: 100%; max-width: 920px; margin: 0 auto; padding: 8px 24px 24px; }
 h1 { font-size: 26px; margin: 12px 0 0; }
