@@ -93,7 +93,7 @@ fn places(app: &tauri::AppHandle) -> anyhow::Result<Places> {
     std::fs::create_dir_all(&models)?;
     let exe = std::env::consts::EXE_SUFFIX;
     Ok(Places {
-        helper: std::env::current_exe()?,
+        helper: kothar_core::edition::helper()?,
         llama: engines.join("llama").join(format!("llama-server{exe}")),
         goose: engines.join("goose").join(format!("goose{exe}")),
         apple: engines.join("apple").join("kothar-apple"),
@@ -120,6 +120,8 @@ struct Setup {
     /// No model was ever chosen, so show the welcome screen.
     first: bool,
     folders: Vec<PathBuf>,
+    /// The App Store edition, without commands.
+    store: bool,
 }
 
 #[derive(serde::Serialize)]
@@ -166,6 +168,7 @@ fn setup(app: tauri::AppHandle, state: State<App>) -> Reply<Setup> {
         start,
         first: s.model.is_none(),
         folders: s.folders.into_iter().filter(|f| f.is_dir()).collect(),
+        store: kothar_core::edition::store(),
         computer,
     })
 }
@@ -841,6 +844,14 @@ fn apple_settings() -> Reply<()> {
     std::process::Command::new("open").arg(page).status().map(drop).map_err(text)
 }
 
+/// Opens the privacy policy in the browser. Apple asks for a way to it in the app.
+#[tauri::command(async)]
+fn privacy() -> Reply<()> {
+    let page = "https://github.com/umair13adil/kothar-local-ai-agent/blob/main/PRIVACY.md";
+    let mut cmd = std::process::Command::new(if cfg!(target_os = "macos") { "open" } else if cfg!(windows) { "explorer" } else { "xdg-open" });
+    cmd.arg(page).spawn().map(drop).map_err(text)
+}
+
 fn main() {
     kothar_core::helper::run_if_helper();
     let app = tauri::Builder::default()
@@ -848,7 +859,7 @@ fn main() {
         .manage(App::default())
         .invoke_handler(tauri::generate_handler![
             setup, use_model, open_thread, change_context, set_mode, family, list_threads, read_thread, rename_thread, delete_thread, export_thread, send, next_questions, answer, stop, undo, made, open_made, formats, ask_for_format, get_model, stop_download, add_model, apple_settings,
-            list_skills, look_at_skill, add_skill, remove_skill, read_skill_file, save_skill
+            privacy, list_skills, look_at_skill, add_skill, remove_skill, read_skill_file, save_skill
         ])
         .build(tauri::generate_context!())
         .expect("could not start Kothar");

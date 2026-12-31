@@ -10,6 +10,7 @@ pub mod code;
 pub mod computer;
 pub mod documents;
 pub mod download;
+pub mod edition;
 pub mod formats;
 pub mod guard;
 pub mod helper;

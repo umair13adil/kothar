@@ -91,7 +91,7 @@ pub fn read_ahead(paths: Vec<PathBuf>, limit: Duration) {
 
 fn in_helper(path: &Path) -> Result<String> {
     let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
-    let mut cmd = Command::new(std::env::current_exe()?);
+    let mut cmd = Command::new(crate::edition::helper()?);
     cmd.arg("read-document").arg(path).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
     crate::process::hide_console(&mut cmd);
     let mut child = cmd.spawn()?;

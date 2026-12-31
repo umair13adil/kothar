@@ -230,6 +230,8 @@ When the user asks a question
 Paths are relative to the folder. A path that starts with @ is something the user added for reading only.
 ";
 
+const NO_COMMANDS: &str = "You cannot run commands or programs, and you cannot install anything. If the user wants that, say so and give them the line to run in Terminal.\n";
+
 const READ_PROMPT: &str = "\
 You are Kothar, an assistant on the user's own computer. The user added files or folders to this chat, and you can read them with tools. Their names start with @.
 
@@ -309,6 +311,7 @@ impl Agent {
             crate::project::read_ahead(folder);
         }
         let prompt = if works { project_prompt(&root) } else if cfg.tools { format!("{READ_PROMPT}- {RULE}\n") } else { CHAT_PROMPT.into() };
+        let prompt = if crate::edition::store() { format!("{prompt}\n{NO_COMMANDS}") } else { prompt };
         // The app's own text has none, so these are from the files in the overview.
         let (prompt, orders) = if works { keep_out(&prompt, "the project folder") } else { (prompt, Vec::new()) };
         forget(&cfg.home);
@@ -379,7 +382,7 @@ impl Agent {
             before: Default::default(),
             turn: Default::default(),
             program: Mutex::new(None),
-            access: Mutex::new(Access::ALL),
+            access: Mutex::new(Access { commands: !crate::edition::store(), ..Access::ALL }),
             orders: Mutex::new((orders, 0)),
             wants: AtomicBool::new(false),
             said: Default::default(),
@@ -435,7 +438,8 @@ impl Agent {
     fn work(&self, earlier: &str, on: &[Skill], asked: &str) -> Result<()> {
         let reach = &self.shared.reach;
         let mode = *self.shared.mode.lock().unwrap();
-        let by_skills = skills::access(on, asked);
+        let mut by_skills = skills::access(on, asked);
+        by_skills.commands &= !crate::edition::store();
         *self.shared.access.lock().unwrap() = by_skills;
         // What the model is told follows the mode at the start. What it may do
         // is looked up again for each tool.

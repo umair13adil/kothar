@@ -16,7 +16,7 @@
   }
 }
 * { box-sizing: border-box; }
-[hidden] { display: none !important; }
+[hidden], body:not(.is-store) .store, .is-store .full { display: none !important; }
 body {
   position: relative; margin: 0; height: 100vh; display: flex; flex-direction: column;
   background: var(--ground); color: var(--ink); font: 16px/1.5 Figtree, sans-serif;

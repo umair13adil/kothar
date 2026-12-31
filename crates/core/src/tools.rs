@@ -603,6 +603,7 @@ pub fn serve_stdio(reach: &Path, approvals: &Path) -> Result<()> {
     let approvals = Approvals(approvals.to_owned());
     // Without a working sandbox there are no commands, only approved edits.
     let commands = match crate::sandbox::check() {
+        _ if crate::edition::store() => false,
         Ok(()) => true,
         Err(e) => {
             eprintln!("file-tools: commands are off: {e:#}");
