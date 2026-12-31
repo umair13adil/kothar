@@ -498,6 +498,12 @@ pub fn asks_for_a_change(question: &str) -> bool {
     question != INTRODUCE && !lower.contains("suggest") && !asks.contains(&start) && lower.split(|c: char| !c.is_alphanumeric()).any(|w| verbs.contains(&w))
 }
 
+/// The words that say what a text is about, without their endings.
+pub fn stems(text: &str) -> Vec<String> {
+    let words: Vec<&str> = text.split_whitespace().collect();
+    words.chunks(8).flat_map(|c| keywords(&c.join(" "))).collect()
+}
+
 fn keywords(question: &str) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     for w in question.split(|c: char| !c.is_alphanumeric() && c != '_') {

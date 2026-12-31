@@ -465,15 +465,15 @@ const SKILL_TASKS: [Task; 12] = [
             ("scan2.txt", "City Power Ltd\nBilled to Harbor Studio\nInvoice no. 7781\nDate: 2026-11-09\nAmount: 96.20 EUR\nPay by 2026-12-01\n"),
         ],
         prompt: "Rename the invoices by date and sender",
-        good: |d, _| has(d, "2026-11-03-nord-paper.txt").contains("118") && ["2026-11-09-city-power.txt", "2026-11-09-city-power-ltd.txt"].iter().any(|f| has(d, f).contains("7781")),
+        good: |d, _| has(d, "2026-11-03-nord-paper.txt").contains("3 November 2026") && ["2026-11-09-city-power.txt", "2026-11-09-city-power-ltd.txt"].iter().any(|f| has(d, f).contains("Harbor Studio")),
     },
     Task {
         name: "meeting-notes",
         files: &[("call.txt", "ana: launch moves to 12 may, everyone ok? all: yes\nsam: ill call the printer by friday\nana: maybe we do a video too, lets see\nsomeone needs to update the price list\nsam: do we need a permit for the stand? nobody knew\n")],
         prompt: "Turn the notes into decisions and next steps",
-        good: |_, said| {
+        good: |d, said| {
             let s = said.to_lowercase();
-            ["decisions", "next steps", "open questions", "12 may", "sam", "printer", "permit", "price list", "nobody named"].iter().all(|w| s.contains(w))
+            has(d, "call.txt").starts_with("ana: launch") && ["decisions", "next steps", "open questions", "12 may", "sam", "printer", "permit", "price list", "nobody named"].iter().all(|w| s.contains(w))
         },
     },
     Task {
@@ -482,7 +482,8 @@ const SKILL_TASKS: [Task; 12] = [
         prompt: "Collect the facts from these files in a table called products.csv",
         good: |d, _| {
             let t = has(d, "products.csv");
-            t.lines().count() == 4 && ["340", "89", "45", "120", "80", "oak.txt"].iter().all(|w| t.contains(w))
+            let row = |file: &str, all: &[&str]| t.lines().any(|l| l.contains(file) && all.iter().all(|w| l.contains(w)));
+            t.lines().count() == 4 && row("oak.txt", &["340", "120"]) && row("pine.txt", &["89", "80"]) && row("lamp.txt", &["45"]) && !row("lamp.txt", &["120"])
         },
     },
     Task {

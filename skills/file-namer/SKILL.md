@@ -5,7 +5,7 @@ license: Apache-2.0
 metadata:
   kothar-title: Clear file names
   kothar-group: Documents
-  kothar-access: "read change"
+  kothar-access: "read rename"
   kothar-try: "Give these files clear names"
   kothar-tool: move_file
   kothar-reads: files

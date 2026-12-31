@@ -18,14 +18,35 @@ const MAX_TEXT: usize = 20_000;
 /// What the agent may do besides reading the folder. It asks before each
 /// change and command in any case. Nothing in Kothar gives a model the
 /// internet, so no skill can have it.
-#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, serde::Serialize)]
 pub struct Access {
+    /// Change the text of files. Then it may also rename and create them.
     pub change: bool,
+    pub rename: bool,
+    /// Make new files, and leave the others alone.
+    pub create: bool,
     pub commands: bool,
 }
 
 impl Access {
-    pub const ALL: Self = Self { change: true, commands: true };
+    pub const ALL: Self = Self { change: true, rename: true, create: true, commands: true };
+
+    fn read(text: &str) -> Self {
+        let has = |word: &str| text.split_whitespace().any(|w| w == word);
+        let change = has("change");
+        Self { change, rename: change || has("rename"), create: change || has("create"), commands: has("commands") }
+    }
+
+    /// Anything at all that touches files.
+    pub fn files(self) -> bool {
+        self.change || self.rename || self.create
+    }
+
+    /// In words, for the model.
+    fn words(self) -> String {
+        let all = [(true, "read files"), (self.change, "change files"), (self.create && !self.change, "make new files"), (self.rename && !self.change, "rename files"), (self.commands, "run commands")];
+        all.iter().filter(|x| x.0).map(|x| x.1).collect::<Vec<_>>().join(", ")
+    }
 }
 
 #[derive(Clone, Debug, serde::Serialize)]
@@ -60,6 +81,20 @@ impl Skill {
             return None;
         }
         Some(asked[start.len()..].trim_start_matches(':').trim())
+    }
+
+    /// Whether to tell the model about it with this message. A small model
+    /// uses what it is told for everything, and then puts a shopping list
+    /// under "Decisions". So it is left out if the user asks for some other
+    /// change. The user's own skills are always in: Kothar cannot judge them.
+    fn fits(&self, asked: &str) -> bool {
+        if self.own || self.started(asked).is_some() || !crate::project::asks_for_a_change(asked) {
+            return true;
+        }
+        // Not the names of files: notes.txt can be a shopping list.
+        let plain: Vec<&str> = asked.split_whitespace().filter(|w| !w.trim_end_matches(|c: char| !c.is_alphanumeric()).contains('.')).collect();
+        let mine = crate::project::stems(&format!("{} {} {}", self.title, self.about, self.start));
+        crate::project::stems(&plain.join(" ")).iter().any(|w| mine.contains(w))
     }
 }
 
@@ -107,7 +142,8 @@ pub fn access(on: &[Skill]) -> Access {
     if on.is_empty() {
         return Access::ALL;
     }
-    Access { change: on.iter().any(|s| s.access.change), commands: on.iter().any(|s| s.access.commands) }
+    let any = |f: fn(&Access) -> bool| on.iter().any(|s| f(&s.access));
+    Access { change: any(|a| a.change), rename: any(|a| a.rename), create: any(|a| a.create), commands: any(|a| a.commands) }
 }
 
 /// What a model must be told about its skills with the next message. `known`
@@ -115,35 +151,33 @@ pub fn access(on: &[Skill]) -> Access {
 ///
 /// The word "skill" is kept out: goose has skills of its own, and a small
 /// model then tries to load one. Each part has a title, for the map.
-pub fn brief(on: &[Skill], known: &mut Vec<String>, tools: bool) -> Vec<(String, String)> {
+pub fn brief(on: &[Skill], asked: &str, known: &mut Vec<String>, tools: bool) -> Vec<(String, String)> {
     let mut out = Vec::new();
     let titles = |some: &[&Skill]| some.iter().map(|s| format!("\"{}\"", s.title)).collect::<Vec<_>>().join(", ");
-    for s in on.iter().filter(|s| !known.contains(&s.id)) {
+    let (still, new): (Vec<&Skill>, Vec<&Skill>) = on.iter().filter(|s| s.fits(asked)).partition(|s| known.contains(&s.id));
+    for s in &new {
         out.push((
             format!("Skill: {}", s.title),
             format!("This is how to do the job \"{}\" ({}) If the message is about something else, work as always and leave this out.\n\n{}\n", s.title, s.about, s.text),
         ));
     }
-    let still: Vec<&Skill> = on.iter().filter(|s| known.contains(&s.id)).collect();
     if !still.is_empty() {
         out.push(("Reminder of the skills".into(), format!("Go on to do {} the way you were told.\n", titles(&still))));
     }
+    let all: Vec<&Skill> = on.iter().collect();
     if known.iter().any(|id| !on.iter().any(|s| s.id == *id)) {
-        let left = if on.is_empty() { "Work as always again".into() } else { format!("The only special jobs now are {}", titles(&on.iter().collect::<Vec<_>>())) };
+        let left = if on.is_empty() { "Work as always again".into() } else { format!("The only special jobs now are {}", titles(&all)) };
         out.push(("A skill was turned off".into(), format!("{left}. Forget how to do the other jobs.\n")));
     }
-    let a = access(on);
-    let cannot = match (a.change, a.commands) {
-        _ if !tools => "",
-        (false, false) => "You can only read files now, not change them or run commands. ",
-        (true, false) => "You cannot run commands now. ",
-        (false, true) => "You cannot change files now. ",
-        (true, true) => "",
-    };
-    if !cannot.is_empty() {
-        out.push(("What the skills may do".into(), format!("{cannot}If the user asks for that, say that they can turn off {} at the message box.\n", titles(&on.iter().collect::<Vec<_>>()))));
+    let access = access(on);
+    if tools && access != Access::ALL {
+        out.push((
+            "What the skills may do".into(),
+            format!("Now you can only {}. If the user asks for more, say that they can turn off {} at the message box.\n", access.words(), titles(&all)),
+        ));
     }
-    *known = on.iter().map(|s| s.id.clone()).collect();
+    known.retain(|id| on.iter().any(|s| s.id == *id));
+    known.extend(new.iter().map(|s| s.id.clone()));
     out
 }
 
@@ -177,7 +211,7 @@ fn parse(text: &str, own: bool) -> Result<Skill> {
     };
     // One that does not say what it needs gets what a thread has without it.
     let access = match head.get("kothar-access") {
-        Some(a) => Access { change: a.contains("change"), commands: a.contains("commands") },
+        Some(a) => Access::read(a),
         None => Access::ALL,
     };
     Ok(Skill {
@@ -350,14 +384,14 @@ mod tests {
             assert!(["Documents", "Writing", "Research", "Code"].contains(&s.group.as_str()), "{s:?}");
             assert!(s.text.len() < 1_500, "{} is long for a small model: {}", s.id, s.text.len());
             // A skill that says to use a tool must be allowed to.
-            for (tool, can) in [("move_file", s.access.change), ("write_file", s.access.change), ("edit_file", s.access.change), ("run_command", s.access.commands)] {
+            for (tool, can) in [("move_file", s.access.rename), ("write_file", s.access.create), ("edit_file", s.access.change), ("run_command", s.access.commands)] {
                 assert!(can || !s.text.contains(tool), "{} uses {tool}", s.id);
             }
         }
         // Each job must be recognized from the button, and end in a tool it may use.
         for s in &all {
             assert_eq!(s.started(&format!("{} Now", s.start.to_uppercase())), Some("Now"), "{}", s.id);
-            assert!(["", "move_file", "write_file", "run_command"].contains(&s.tool.as_str()) && (s.tool.is_empty() || s.access.change), "{}", s.id);
+            assert!(["", "move_file", "write_file", "run_command"].contains(&s.tool.as_str()) && (s.tool.is_empty() || s.access.files()), "{}", s.id);
         }
         assert_eq!(all[0].started("What do I owe?"), None);
         assert_eq!(all[0].started("Rename the invoices by date and sendé"), None);
@@ -372,7 +406,7 @@ mod tests {
         assert_eq!((s.text.as_str(), s.access), ("# Hi\n\n---\nmore", Access::ALL));
         let s = parse("---\nname: \"a b\"\ndescription: 'It''s: fine'\nmetadata:\n  author: x\n  kothar-access: \"read\"\n  kothar-title: Made by Kothar\n---\nDo it", true).unwrap();
         assert_eq!((s.title.as_str(), s.about.as_str()), ("A b", "It's: fine"));
-        assert!(s.own && s.group.is_empty() && s.access == Access { change: false, commands: false });
+        assert!(s.own && s.group.is_empty() && s.access == Access::default());
         for bad in ["", "# Just text", "---\nname: x\n---\nbody", "---\nname: x\ndescription: y\n---\n", "---\nname: ../..\ndescription: y\n---\nz"] {
             assert!(parse(bad, true).is_err(), "{bad:?}");
         }
@@ -417,20 +451,36 @@ mod tests {
     }
 
     #[test]
+    fn a_skill_stays_out_of_other_work() {
+        let all = all(Path::new("/nowhere"));
+        let fits = |id: &str, asked: &str| all.iter().find(|s| s.id == id).unwrap().fits(asked);
+        for other in ["Fix the spelling mistake in notes.txt.", "Add this line to the end of log.md: - Wednesday: varnished", "Create a file called todo.md with these items: Buy paint, Call Sam."] {
+            assert!(!fits("meeting-notes", other), "{other}");
+        }
+        for mine in ["Please go through call.txt", "Write the decisions to a file", "Turn the notes into decisions and next steps", "and april?"] {
+            assert!(fits("meeting-notes", mine), "{mine}");
+        }
+        assert!(fits("invoice-sorter", "Rename all invoices") && fits("test-fixer", "Fix the failing login") && !fits("table-maker", "Rename a.txt to b.txt"));
+    }
+
+    #[test]
     fn tells_the_model_only_what_is_new() {
         let all = all(Path::new("/nowhere"));
         let one = |id: &str| all.iter().find(|s| s.id == id).unwrap().clone();
         let (review, tests) = (one("code-reviewer"), one("test-fixer"));
         let mut known = Vec::new();
-        assert!(brief(&[], &mut known, true).is_empty());
+        assert!(brief(&[], "Hi", &mut known, true).is_empty());
         let text = |b: Vec<(String, String)>| b.into_iter().map(|x| x.1).collect::<String>();
-        let first = text(brief(std::slice::from_ref(&review), &mut known, true));
-        assert!(first.contains(&review.text) && first.contains("only read files"));
-        let second = text(brief(&[review.clone(), tests.clone()], &mut known, true));
-        assert!(!second.contains(&review.text) && second.contains("Go on to do") && second.contains(&tests.text) && !second.contains("only read"));
-        assert!(text(brief(&[], &mut known, true)).contains("Work as always"));
+        let first = text(brief(std::slice::from_ref(&review), "Hi", &mut known, true));
+        assert!(first.contains(&review.text) && first.contains("you can only read files. "));
+        let second = text(brief(&[review.clone(), tests.clone()], "Hi", &mut known, true));
+        assert!(!second.contains(&review.text) && second.contains("Go on to do") && second.contains(&tests.text) && !second.contains("only read files."));
+        assert!(text(brief(&[], "Hi", &mut known, true)).contains("Work as always"));
         assert!(known.is_empty());
-        assert_eq!(access(&[review]), Access { change: false, commands: false });
+        assert_eq!(access(&[review]), Access::default());
+        let names = one("file-namer");
+        assert_eq!(names.access, Access { rename: true, ..Default::default() });
+        assert_eq!(access(&[names, one("table-maker")]), Access { rename: true, create: true, ..Default::default() });
         assert_eq!(access(&[]), Access::ALL);
     }
 }

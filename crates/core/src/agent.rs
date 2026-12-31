@@ -329,14 +329,16 @@ impl Agent {
         let access = skills::access(on);
         *self.shared.access.lock().unwrap() = access;
         let first = on.iter().any(|s| s.reads && !self.known.lock().unwrap().contains(&s.id));
-        let brief = skills::brief(on, &mut self.known.lock().unwrap(), self.tools);
-        let mut text = with_skills(earlier, &brief, asked);
+        let brief = skills::brief(on, asked, &mut self.known.lock().unwrap(), self.tools);
         let steps = &self.shared.steps;
         let mut given: Vec<_> = (!earlier.is_empty()).then(|| ("Earlier in this thread".into(), earlier.into())).into_iter().collect();
-        given.extend(brief);
+        given.extend(brief.iter().cloned());
+        for s in on.iter().filter(|s| brief.iter().any(|b| b.0 == format!("Skill: {}", s.title))) {
+            (self.shared.on_event)(Event::Tool { name: "skill".into(), args: json!({ "title": s.title }) });
+        }
         if !self.tools {
             steps.message(asked, None, &given);
-            self.turn(&text)?;
+            self.turn(&with_skills(earlier, &brief, asked))?;
             steps.model_ended();
             return Ok(());
         }
@@ -344,7 +346,7 @@ impl Agent {
         // the question itself.
         let job = on.iter().find_map(|s| Some((s, s.started(asked)?)));
         let about = job.map_or(asked, |j| if j.1.is_empty() { asked } else { j.1 });
-        let change = access.change && job.map_or_else(|| crate::project::asks_for_a_change(asked), |j| !j.0.tool.is_empty());
+        let change = access.files() && job.map_or_else(|| crate::project::asks_for_a_change(asked), |j| !j.0.tool.is_empty());
         let tool = job.map_or("", |j| if change { &j.0.tool } else { "" });
         let tool = if tool.is_empty() && change && asked.to_lowercase().contains("rename") { "move_file" } else { tool };
 
@@ -365,6 +367,13 @@ impl Agent {
             let what = if change { "You want a change" } else { "You ask a question" };
             steps.message(asked, Some((what, crate::project::understood(about), change)), &given);
         }
+        // The files go before the question: small models do best what they read
+        // last.
+        let mut before = brief;
+        if whole {
+            before.push((String::new(), format!("These are the files in the folder:\n{places}")));
+        }
+        let mut text = with_skills(earlier, &before, asked);
         if change {
             // Small models that can already see the text like to answer
             // with a new text, and say that it is done.
@@ -375,14 +384,16 @@ impl Agent {
                 "run_command" => "start with run_command. To change a file, first call read_file, then edit_file.",
                 _ => "if this asks for a change to files, first call read_file, then make the change with edit_file, write_file or move_file.",
             };
-            if whole {
-                text += &format!(" These are the files:\n{places}");
-            } else if !places.is_empty() {
+            if whole && ["move_file", "write_file"].contains(&tool) {
+                let names: Vec<String> = crate::project::parts(&places).into_iter().map(|p| p.0).collect();
+                let what = if tool == "move_file" { "Look at each of these" } else { "Leave none of these out" };
+                text += &format!(" {what}: {}.", names.join(", "));
+            } else if !whole && !places.is_empty() {
                 text += &format!(" These files may matter:\n{places}");
             }
             text += ")";
         } else if whole {
-            text += &format!("\n\n(Added by the app: these are the files in the folder. If a part is missing, use read_file.)\n{places}");
+            text += "\n\n(Added by the app: the files are above, so do not search for them. Answer here in the chat, and change no file.)";
         } else if !places.is_empty() {
             text += &format!(
                 "\n\n(Added by the app: these places in the project may matter. They are parts of files. \
@@ -641,7 +652,11 @@ impl Shared {
             Decision::NotWithSkills => {
                 let first = !std::mem::replace(&mut self.turn.lock().unwrap().refused, true);
                 if first {
-                    let what = if tool == "run_command" { "run a command" } else { "change a file" };
+                    let what = match tool {
+                        "run_command" => "run a command",
+                        "move_file" => "rename a file",
+                        _ => "change a file",
+                    };
                     let note = format!("Kothar did not let the model {what}, because no skill that is on may do that. To allow it, turn the skills off and ask again.");
                     (self.on_event)(Event::Note { text: note });
                 }

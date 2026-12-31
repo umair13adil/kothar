@@ -108,7 +108,7 @@ impl Chat for Apple {
         let ends = self.ends.lock().unwrap();
         let mut given: Vec<_> = (!earlier.is_empty()).then(|| ("Earlier in this thread".into(), earlier.into())).into_iter().collect();
         // Its memory is short, so it is told each time, and long skills are cut.
-        let mut brief = skills::brief(skills, &mut Vec::new(), false);
+        let mut brief = skills::brief(skills, text, &mut Vec::new(), false);
         for b in &mut brief {
             b.1 = b.1.chars().take(4_000).collect();
         }

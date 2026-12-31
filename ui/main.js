@@ -726,6 +726,7 @@ const short = (path = "") => (thread?.folder && path.startsWith(thread.folder) ?
 const did = {
   list_files: () => "Looked at the files",
   read_file: (a) => `Read ${short(a?.path)}`,
+  skill: (a) => `Used the skill ${a?.title}`,
   search_files: (a) => `Searched for "${a?.text ?? a?.query ?? ""}"`,
 };
 /* The map of the steps */

@@ -5,7 +5,7 @@ license: Apache-2.0
 metadata:
   kothar-title: Invoice sorter
   kothar-group: Documents
-  kothar-access: "read change"
+  kothar-access: "read rename"
   kothar-try: "Rename the invoices by date and sender"
   kothar-tool: move_file
   kothar-reads: files

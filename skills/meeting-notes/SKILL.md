@@ -5,7 +5,7 @@ license: Apache-2.0
 metadata:
   kothar-title: Meeting notes
   kothar-group: Writing
-  kothar-access: "read change"
+  kothar-access: "read create"
   kothar-try: "Turn the notes into decisions and next steps"
   kothar-reads: files
 ---
@@ -16,4 +16,4 @@ Turn notes or a transcript into three short parts, in this order: Decisions, Nex
 - Use only what is in the notes. Do not add advice.
 - Leave out a part that has nothing in it.
 
-If the user wants a file, write a new .md file next to the notes and leave the notes as they are.
+Answer in the chat. Only if the user asks for a file, write a new .md file. Never change the notes themselves.

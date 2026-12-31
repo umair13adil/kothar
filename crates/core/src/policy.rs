@@ -25,7 +25,10 @@ pub enum Decision {
 
 pub fn decide(root: &Path, access: Access, tool: &str, args: &Value) -> Decision {
     match tool {
-        "write_file" | "edit_file" | "move_file" if !access.change => Decision::NotWithSkills,
+        "edit_file" if !access.change => Decision::NotWithSkills,
+        "move_file" if !access.rename => Decision::NotWithSkills,
+        // New files only, if it may not change the ones that are there.
+        "write_file" if !access.create || !access.change && exists(root, args) => Decision::NotWithSkills,
         "run_command" if !access.commands => Decision::NotWithSkills,
         "list_files" | "read_file" | "search_files" => {
             match tools::inside(root, args["path"].as_str().unwrap_or(".")) {
@@ -45,6 +48,11 @@ pub fn decide(root: &Path, access: Access, tool: &str, args: &Value) -> Decision
         },
         _ => Decision::Refuse,
     }
+}
+
+/// Also true if the path is no good, to be safe.
+fn exists(root: &Path, args: &Value) -> bool {
+    tools::inside(root, args["path"].as_str().unwrap_or_default()).map_or(true, |p| p.symlink_metadata().is_ok())
 }
 
 #[cfg(test)]
@@ -73,7 +81,12 @@ mod tests {
         };
         // The edit and the move fit no file, so the tool itself says so.
         assert_eq!(try_all(Access::ALL), ['a', '?', 'a', 'a', '?']);
-        assert_eq!(try_all(Access { change: false, commands: false }), ['a', '-', '-', '-', '-']);
-        assert_eq!(try_all(Access { change: true, commands: false }), ['a', '?', 'a', 'a', '-']);
+        assert_eq!(try_all(Access::default()), ['a', '-', '-', '-', '-']);
+        assert_eq!(try_all(Access { commands: false, ..Access::ALL }), ['a', '?', 'a', 'a', '-']);
+        assert_eq!(try_all(Access { rename: true, ..Default::default() }), ['a', '-', '-', 'a', '-']);
+        let create = Access { create: true, ..Default::default() };
+        assert_eq!(try_all(create), ['a', '?', '-', '-', '-']);
+        std::fs::write(root.join("a.txt"), "mine").unwrap();
+        assert_eq!(try_all(create), ['a', '-', '-', '-', '-'], "it may not write over a file");
     }
 }

@@ -11,7 +11,7 @@ metadata:
 ---
 Answer only from the files in the folder, never from what you know.
 
-- Look for the answer with search_files, in more than one way of saying it, and open the file with read_file.
+- Read the files you were given line by line. If they are cut off, search for one single word at a time with search_files.
 - After each statement give the sentence it comes from, copied exactly, in quotes, with the name of the file.
 - If the files disagree, show both.
-- If the files do not have the answer, say "The files do not say", and name the words you searched for.
+- If the files do not have the answer, say "The files do not say".

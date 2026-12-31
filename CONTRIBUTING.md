@@ -58,7 +58,7 @@ Run these on your own computer before you open a pull request. The automatic bui
 
 ## Add a skill to the gallery
 
-1. Write `skills/NAME/SKILL.md` in the [Agent Skills](https://agentskills.io) format, and copy the `metadata` part from another one. `kothar-access` says what the skill may do: `read`, and `change` and `commands` if it needs them. `kothar-try` is offered as the first thing to say, and waits for more words if it ends in a colon.
+1. Write `skills/NAME/SKILL.md` in the [Agent Skills](https://agentskills.io) format, and copy the `metadata` part from another one. `kothar-access` says what the skill may do: `read`, and what else it needs: `rename`, `create` (new files only), `change` (any file) or `commands`. Ask for the least that does the job. `kothar-try` is offered as the first thing to say, and waits for more words if it ends in a colon.
 2. Keep it under 1,500 characters. It is read by small models, so say what to do in a few plain steps.
 3. Add it to `GALLERY` in `crates/core/src/skills.rs`, a drawing to `seals` in `ui/skills.js`, and a job to `SKILL_TASKS` in `kothar-probe.rs`.
 

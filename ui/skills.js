@@ -70,7 +70,8 @@ function toggleSkill(id) {
 /** What a skill may touch. What it may not is struck out. */
 function touches({ access }) {
   const box = el("ul", "touches");
-  for (const [name, can] of [["Read files", true], ["Change files", access.change], ["Commands", access.commands], ["Internet", false]]) {
+  const files = !access.change && [access.rename && "Rename files", access.create && "Make new files"].filter(Boolean);
+  for (const [name, can] of [["Read files", true], ...(files?.length ? files.map((f) => [f, true]) : [["Change files", access.change]]), ["Commands", access.commands], ["Internet", false]]) {
     const n = el("li");
     n.append(el(can ? "b" : "s", "", name));
     if (!can) n.append(el("span", "unseen", " not possible"));

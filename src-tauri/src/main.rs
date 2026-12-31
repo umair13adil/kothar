@@ -266,7 +266,7 @@ fn open_thread(app: tauri::AppHandle, state: State<App>, folder: Option<PathBuf>
                 Event::Replace { text } => turn.replace_text(text.clone()),
                 Event::Note { text } => turn.parts.push(Part::Note { text: text.clone() }),
                 // The other tools are in the thread as something to decide on.
-                Event::Tool { name, args } if ["list_files", "read_file", "search_files"].iter().any(|t| name.ends_with(t)) => {
+                Event::Tool { name, args } if ["list_files", "read_file", "search_files", "skill"].iter().any(|t| name.ends_with(t)) => {
                     turn.parts.push(Part::Tool { name: name.clone(), args: args.clone() });
                 }
                 Event::Step { step } => turn.set_step(step),
