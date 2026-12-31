@@ -229,6 +229,10 @@ const WINDOW: usize = 14;
 /// To find a mistake, a model needs more of the code than to explain it.
 const DEEP: &[&str] = &["bug", "bugs", "review", "mistake", "wrong", "broken", "crash", "improve", "refactor", "fails"];
 const DEEP_WINDOW: usize = 150;
+const LOG_WINDOW: usize = 30;
+/// Two of these and the rest must fit into 16,000 tokens. Numbers and codes
+/// need a token for every two or three letters.
+const MAX_PART: usize = 8_000;
 /// Words that say nothing about what to look for.
 const COMMON: &[&str] = &[
     "about", "after", "again", "also", "and", "any", "app", "application", "are", "because", "been", "before", "being", "bug", "bugs", "but",
@@ -366,8 +370,11 @@ fn search(all: &[(String, PathBuf)], question: &str, root: Option<&Path>, only_w
         return out;
     }
     for (_, name, start, text) in places.iter().take_while(|p| p.0 > top * 0.5).take(most) {
-        let part: Vec<String> = text.lines().skip(start.saturating_sub((window - WINDOW) / 4)).take(window).map(|l| l.chars().take(if crate::logs::is_log(name) { 400 } else { 160 }).collect()).collect();
-        out += &format!("--- {name}, from line {} ---\n{}\n", start.saturating_sub((window - WINDOW) / 4) + 1, part.join("\n"));
+        // The lines of a log are long, and too many of them fill the memory.
+        let (window, wide) = if crate::logs::is_log(name) { (window.min(LOG_WINDOW), 300) } else { (window, 160) };
+        let from = start.saturating_sub((window - WINDOW) / 4);
+        let part: Vec<String> = text.lines().skip(from).take(window).map(|l| l.chars().take(wide).collect()).collect();
+        out += &format!("--- {name}, from line {} ---\n{}\n", from + 1, cut(&part.join("\n"), MAX_PART));
     }
     out
 }

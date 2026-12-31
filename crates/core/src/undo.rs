@@ -71,6 +71,12 @@ impl Undo {
         self.write()
     }
 
+    /// Each file that is saved and still there, with its text from before.
+    pub fn before(&self) -> Vec<(PathBuf, Option<String>)> {
+        let text = |c: &String| std::fs::read(self.dir.join(c)).map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default();
+        self.saved.iter().filter(|s| s.path.is_file()).map(|s| (s.path.clone(), s.copy.as_ref().map(text))).collect()
+    }
+
     pub fn len(&self) -> usize {
         self.saved.len()
     }

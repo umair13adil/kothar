@@ -141,6 +141,9 @@ pub fn plan(root: &Path, tool: &str, args: &Value) -> Result<Vec<Change>> {
             if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("csv")) {
                 text = even_rows(&text);
             }
+            if let Some(last) = crate::code::stops_short(&path, &text) {
+                bail!("the text stops in the middle, at: {last}\nNothing was written. Call write_file again with the whole file, and write each \" in it as \\\"");
+            }
             make::bytes(&path, &text)?; // Before the user is asked, not after.
             let after = Some(text);
             Ok(vec![Change { path, before, after }])

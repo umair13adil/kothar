@@ -56,6 +56,8 @@ pub struct AgentConfig {
     pub tools: bool,
     /// Gets the files changed by approved edits. Commands are not covered.
     pub undo: Arc<Mutex<Undo>>,
+    /// Files that this chat made before.
+    pub made: Vec<PathBuf>,
 }
 
 #[derive(Clone, Debug, serde::Serialize)]
@@ -115,6 +117,8 @@ struct Turn {
 /// After so many changes in one turn, the Auto mode asks again. A small model
 /// can lose its way.
 const MAX_AUTO: usize = 25;
+/// How often Kothar asks for the rest of a change at most.
+const MAX_AGAIN: usize = 5;
 /// A build can make hundreds of files, and nobody wants to see those.
 const MAX_FROM_COMMANDS: usize = 20;
 
@@ -164,6 +168,8 @@ struct Shared {
     /// Tool call id to tool name. The question itself has only a title.
     names: Mutex<HashMap<String, String>>,
     undo: Arc<Mutex<Undo>>,
+    /// Files this chat made. It may write those again.
+    made: Mutex<Vec<PathBuf>>,
     /// The files that were there before the first command of this message.
     before: Mutex<Option<HashSet<String>>>,
     /// What the skills that are on may do.
@@ -191,6 +197,7 @@ You are Kothar, a senior engineer and assistant. You work inside one folder on t
 When the user asks for a change
 - Do the work with your tools. Do not only describe it: new text in your answer changes no file.
 - Read a file before you change it. To change part of a file use edit_file. Use write_file only for a new file or a full rewrite.
+- For something new in a code project, first read the files of a similar part. If each part has its own files, make new files next to them in the same way with write_file, one call for each file. Then connect them with edit_file where the similar part is connected.
 - Change only what the user asked for. The app shows the user each change and asks them, so do not ask for permission in text.
 - You can make .pdf, .docx, .xlsx and any text file, also .svg drawings. You cannot make photos, sound or video. If the user wants one, say so.
 - When you are done, say in one or two sentences what is different now.
@@ -347,6 +354,7 @@ impl Agent {
             asks: Default::default(),
             names: Default::default(),
             undo: cfg.undo.clone(),
+            made: Mutex::new(cfg.made.clone()),
             before: Default::default(),
             turn: Default::default(),
             access: Mutex::new(Access::ALL),
@@ -550,9 +558,29 @@ impl Agent {
             let turn = self.shared.turn.lock().unwrap();
             turn.let_down() || change && turn.claims_a_change() || (!turn.acted && ["move_file", "write_file"].contains(&tool))
         };
-        for again in 0..2 {
-            if !nothing(tool) {
+        // Code that cannot run: an import of nothing, or a file nobody uses.
+        let gaps = || {
+            let turn = self.shared.turn.lock().unwrap();
+            if turn.stopped { Vec::new() } else { crate::code::missing(root, &self.shared.undo.lock().unwrap().before()) }
+        };
+        let mut last = Vec::new();
+        for again in 0..MAX_AGAIN {
+            let open = gaps();
+            // After two times only as long as it gets somewhere.
+            if open.is_empty() && (again > 1 || !nothing(tool)) || again > 1 && open == last {
                 break;
+            }
+            if let Some(first) = open.first() {
+                steps.checked("Something is missing in the code, so Kothar asks for it", false, &first.says);
+                // One at a time, which is what a small model can do.
+                self.turn(&format!(
+                    "(From the app: the work is not complete. {}. Do this one thing now, with write_file for a new file or edit_file for a change, and change nothing else. This is {} now:\n{}\n)",
+                    first.says,
+                    first.at.strip_prefix(root).unwrap_or(&first.at).display(),
+                    crate::project::cut(&std::fs::read_to_string(&first.at).unwrap_or_default(), 4_000),
+                ))?;
+                last = open;
+                continue;
             }
             let some = !self.shared.undo.lock().unwrap().is_empty();
             steps.checked(
@@ -582,7 +610,11 @@ impl Agent {
             n => format!("Checked: {n} files were changed"),
         };
         steps.checked(&title, true, "Counts the changes that were made with undo. What a command did is not counted.");
-        if nothing(tool) {
+        let open = gaps();
+        if !open.is_empty() {
+            let note = format!("This code is not complete yet. {}. Ask for it, or use a larger model.", open.iter().map(|g| g.says.as_str()).collect::<Vec<_>>().join(". "));
+            (self.shared.on_event)(Event::Note { text: note });
+        } else if nothing(tool) {
             let note = if files == 0 {
                 "No file was made or changed. Try to say which file you want and what goes in it, or use a larger model."
             } else {
@@ -625,6 +657,7 @@ impl Chat for Agent {
             files.extend(new);
         }
         if !files.is_empty() || !moved.is_empty() {
+            self.shared.made.lock().unwrap().extend(files.iter().chain(moved.iter().map(|m| &m.1)).cloned());
             (self.shared.on_event)(Event::Made { files, moved });
         }
         result
@@ -789,6 +822,15 @@ impl Shared {
         }
     }
 
+    /// A PDF or Office file of the user's has a look that Kothar cannot make
+    /// again, so the model gets no way to write over it, only over its own.
+    fn not_over(&self, tool: &str, args: &Value) -> Option<String> {
+        let name = args["path"].as_str().filter(|n| tool == "write_file" && crate::make::is_made(n))?;
+        let path = self.reach.find(name).ok()?;
+        let mine = self.made.lock().unwrap().contains(&path) || self.undo.lock().unwrap().made().0.contains(&path);
+        (path.exists() && !mine).then(|| format!("{name} is there already and belongs to the user, so nothing was written. Call write_file again now with another name that is not in the folder yet, and the same content"))
+    }
+
     /// How often this change has failed in this turn, with this time.
     fn same_again(&self, args: &Value) -> usize {
         let failed = &mut self.turn.lock().unwrap().failed;
@@ -803,6 +845,12 @@ impl Shared {
         // Tools that are not Kothar's become "", which is refused.
         let tool = full.strip_prefix("kothar__").unwrap_or("");
         (self.on_event)(Event::Tool { name: full.clone(), args: args.clone() });
+        if let Some(why) = self.not_over(tool, &args) {
+            // The tool gives the model the reason, and writes nothing.
+            self.turn.lock().unwrap().failed.push(args);
+            let _ = self.permission(id, self.approvals.refuse(&why).is_ok());
+            return;
+        }
         let access = *self.access.lock().unwrap();
         let mode = *self.mode.lock().unwrap();
         let mut decision = decide(&self.reach, mode, access, tool, &args);

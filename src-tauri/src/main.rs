@@ -366,6 +366,7 @@ fn open_thread(app: tauri::AppHandle, state: State<App>, start: Start) -> Reply<
                 context: context(),
                 tools,
                 undo: undo.clone(),
+                made: thread.made.clone(),
             },
             on_event,
         )

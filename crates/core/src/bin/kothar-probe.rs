@@ -304,6 +304,7 @@ fn start_on(engines: &Path, source: &dyn ModelSource, model: &str, folder: Optio
             context: CONTEXT,
             tools: true,
             undo,
+            made: Vec::new(),
         },
         move |e| drop(tx.send(e)),
     )?);
