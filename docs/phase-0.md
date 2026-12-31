@@ -1,17 +1,20 @@
 # Phase 0: does the plan work?
 
-Checked on 30 December 2026 with llama.cpp b13837, goose 1.64.0 and MXC 1.3.0. "Linux" is a development machine with 4 processor cores and no graphics card. "Mac" is an Apple M4 with 24 GB of memory on macOS 26.6.
+Checked on 30 and 31 December 2026 with llama.cpp b13837, goose 1.64.0 and MXC 1.3.0. "Linux" is a development machine with 4 processor cores and no graphics card. "Mac" is an Apple M4 with 24 GB of memory on macOS 26.6.
 
 | Question | Linux | Mac | Windows |
 | --- | --- | --- | --- |
-| Can the app run local models itself? | Yes | Yes | Not tested |
-| Can goose be the agent? | Yes | Yes | Not tested |
-| Can small models do the work? | Yes, see below | Only a 3B model tried: 7 of 10 | Not tested |
-| Does the sandbox hold? | Yes | Yes | Not tested |
-| Installer under 120 MB | Not built | Yes, 75 MB | Not tested |
-| Under 250 MB of memory when idle | Not measured | Yes, 192 MB | Not tested |
+| Can the app run local models itself? | Yes | Yes | Yes |
+| Can goose be the agent? | Yes | Yes | Yes |
+| Can small models do the work? | Yes, see below | Only a 3B model tried: 7 of 10 | Being checked |
+| Does the sandbox hold? | Yes | Yes | Yes, on Windows 11 |
+| Installer under 120 MB | Not built | Yes, 75 MB | Yes, 55 MB |
+| Under 250 MB of memory when idle | Not measured | Yes, 192 MB | Yes, 105 MB |
 
-The Mac checks were run by hand. The automatic Mac and Windows checks in `.github/workflows/phase-0.yml` have not run yet.
+The Mac checks were run by hand and by GitHub, the Windows checks only by GitHub (`.github/workflows/phase-0.yml`). Two things about the Windows column:
+
+- GitHub's normal Windows machine is a server version without the sandbox. The sandbox check ran on a Windows 11 25H2 machine with an ARM processor, and the rest on the server version.
+- Nobody has used the window on Windows by hand yet. The app was only started and measured there.
 
 ## Ten file tasks
 
@@ -35,6 +38,10 @@ The 3B model is there to test the parts quickly and is not one Kothar will offer
 **The sandbox goes around each command.** The plan put it around the whole agent, which would have needed a hole for the model server. A command needs no network, so it gets none, not even the local model server.
 
 **goose contacts the internet on every start.** It downloads a model list from models.dev and has no switch to stop that. Kothar gives it a web proxy that does not exist, which blocks its web requests. This relies on goose respecting the proxy setting, so a firm block is still to do.
+
+**"Don't allow" has to end the turn.** At first the 3B model kept trying the same change in other ways after a refusal, up to nine more tool calls. Now Kothar stops there and the user says what to do instead.
+
+**A blocked connection and a broken program look the same.** The Windows sandbox at first stopped most programs from starting at all, and the network check passed because of that. The check now uses a client that must report back. In the sandbox, Windows programs may now use the window system, but not the clipboard, other programs' windows or simulated typing.
 
 **Thinking is off for now.** With it on, the 3B model wrote hundreds of words before its first step.
 

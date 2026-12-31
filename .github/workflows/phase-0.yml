@@ -97,3 +97,32 @@ jobs:
         run: cargo build --release -p kothar-core --bin kothar-probe
       - name: "Question 4: the sandbox holds"
         run: ./target/release/kothar-probe sandbox
+
+  # A 7 GB download, so only when asked for: by hand, or with a "ten-tasks"
+  # label on the pull request. GitHub's Macs have too little memory for it.
+  ten-tasks:
+    name: Ten file tasks on Windows
+    if: ${{ github.event_name == 'workflow_dispatch' || contains(github.event.pull_request.labels.*.name, 'ten-tasks') }}
+    runs-on: windows-2025
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: bash
+    env:
+      MODEL: gemma-4-12b-it-Q4_K_M
+    steps:
+      - uses: actions/checkout@v7
+      - uses: Swatinem/rust-cache@v2
+      - name: Get llama.cpp and goose
+        run: python scripts/fetch_engines.py
+      - name: Get the model
+        run: |
+          mkdir big
+          curl -sSfL --retry 3 -o big/$MODEL.gguf https://huggingface.co/unsloth/gemma-4-12b-it-GGUF/resolve/main/$MODEL.gguf
+      - name: Build
+        run: cargo build --release -p kothar-core --bin kothar-probe
+      - name: "Question 3: ten file tasks"
+        run: |
+          ./target/release/kothar-probe tasks src-tauri/engines big $MODEL | tee tasks.log
+          passed=$(sed -nE 's/^RESULT .*: ([0-9]+) of 10$/\1/p' tasks.log)
+          [ "$passed" -ge 8 ]
