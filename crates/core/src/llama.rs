@@ -206,7 +206,9 @@ fn preset_text(models: &[(String, PathBuf)]) -> Result<String> {
         if path.contains([';', '#', '\n', '\r']) || name.contains([']', '[', '\n', '\r']) {
             bail!("{path}: move this model to a folder without ; or # in its name");
         }
-        text += &format!("\n[{name}]\nmodel = {path}\n");
+        // The usual 0.8 is for stories. Small models need less chance to copy
+        // file text exactly and to use the tools.
+        text += &format!("\n[{name}]\nmodel = {path}\ntemp = 0.2\n");
     }
     Ok(text)
 }

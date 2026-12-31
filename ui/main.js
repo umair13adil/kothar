@@ -14,6 +14,7 @@ let download = null; // { id, got, total, checking } while one runs.
 let after = null; // What to do when the download is done.
 let picked = null; // The choice on the welcome page.
 let bubble = null; // The reply being written.
+let getting = null; // Settles when the model has said what the folder is about.
 let turn = 0; // Counts messages and threads, to know when an answer is late.
 
 // Text only ever goes in through textContent: file and model text is not trusted.
@@ -357,11 +358,11 @@ async function openThread(folder, keep = false) {
   show("thread");
   busy(true, `Getting ${nameOf(model)} ready`);
   $("stop").hidden = true;
-  let tools = false;
+  let opened;
   try {
     if (!(await ready)) throw "The model did not start. Choose another one under Models.";
     if (mine !== turn) return;
-    tools = await invoke("open_thread", { folder, keep });
+    opened = await invoke("open_thread", { folder, keep });
   } catch (e) {
     if (mine !== turn) return;
     busy(false);
@@ -370,13 +371,14 @@ async function openThread(folder, keep = false) {
     return;
   }
   if (mine !== turn) return;
-  thread.tools = tools;
+  thread.tools = opened.tools;
   if (keep) {
     add(el("p", "note", `Now using ${nameOf(model)}. ${model === APPLE ? "It remembers less, so it works from the latest part of this thread." : "The thread carries on from here."}`));
   }
-  if (folder && !tools) chatOnly(folder);
-  else if (!keep && folder) ideas();
-  busy(false);
+  if (folder && !opened.tools) chatOnly(folder);
+  const fresh = folder && opened.tools && opened.questions.length && !chat.querySelector(".user");
+  if (fresh) getting = introduce(mine, opened.questions);
+  else busy(false);
   look().catch(() => {}); // For the list of recent folders.
 }
 
@@ -394,11 +396,26 @@ function chatOnly(folder) {
   card.append(row);
 }
 
+/** Says what a folder is about before the user asks. Typing stays possible. */
+async function introduce(mine, questions) {
+  busy(true, `Getting to know ${leaf(thread.folder)}`);
+  $("send").hidden = $("send").disabled = false;
+  try {
+    await invoke("send", {});
+  } catch {
+    // Only a welcome. The user can ask all the same.
+  }
+  getting = null;
+  if (mine !== turn) return;
+  ideas(questions);
+  busy(false);
+}
+
 /** Something to start with in a new project thread. */
-function ideas() {
+function ideas(questions) {
   const row = add(el("div", "row"));
   row.id = "ideas";
-  for (const t of ["Explain what this project does", "Show me where to start reading", "Find a bug and suggest a fix"]) {
+  for (const t of questions) {
     row.append(button(t, "soft", () => { $("text").value = t; $("composer").requestSubmit(); }));
   }
 }
@@ -553,6 +570,7 @@ listen("agent", ({ payload: e }) => {
   } else if (e.type === "replace") {
     write(() => e.text);
   } else if (e.type === "note") {
+    bubble = null;
     add(el("p", "note", e.text));
   } else if (e.type === "tool") {
     bubble = null;
@@ -584,6 +602,12 @@ $("composer").onsubmit = async (ev) => {
   add(el("div", "bubble user", text));
   bubble = null;
   busy(true);
+  if (getting) {
+    // The question is more important than the introduction.
+    invoke("stop").catch(() => {});
+    await getting;
+    bubble = null;
+  }
   let files = 0;
   try {
     files = await invoke("send", { text });

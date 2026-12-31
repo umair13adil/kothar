@@ -121,6 +121,9 @@ pub fn plan(root: &Path, tool: &str, args: &Value) -> Result<Vec<Change>> {
                 replace = replace.replace("\r\n", "\n").replace('\n', "\r\n");
             }
             match before.matches(&find).count() {
+                0 if before.len() < 2_000 => {
+                    bail!("the text in \"find\" is not in {given}. This is the file now:\n{before}\nCall edit_file again and copy the text exactly")
+                }
                 0 => bail!("the text in \"find\" is not in {given}. Read the file and copy it exactly"),
                 1 => {}
                 n => bail!("the text in \"find\" is in {given} {n} times. Include more of the text around it"),
@@ -234,6 +237,15 @@ fn walk(dir: &Path) -> impl Iterator<Item = ignore::DirEntry> {
         .build()
         .flatten()
         .skip(1) // The folder itself.
+}
+
+/// All files worth showing, as paths from `root` with "/" between folders.
+pub(crate) fn files(root: &Path) -> Vec<String> {
+    walk(root)
+        .take(50_000)
+        .filter(|e| e.file_type().is_some_and(|t| t.is_file()))
+        .map(|e| shown(root, e.path()))
+        .collect()
 }
 
 fn shown(root: &Path, path: &Path) -> String {

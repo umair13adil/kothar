@@ -9,6 +9,7 @@ use kothar_core::computer::{self, Computer};
 use kothar_core::download;
 use kothar_core::library::{self, Local};
 use kothar_core::llama::{Llama, LlamaConfig};
+use kothar_core::project;
 use kothar_core::source::ModelSource;
 use settings::Settings;
 use std::path::PathBuf;
@@ -187,10 +188,18 @@ fn context() -> u32 {
     if computer::detect().memory_gb >= 16.0 { 32_768 } else { 16_384 }
 }
 
+#[derive(serde::Serialize)]
+struct Opened {
+    /// Whether it can use files.
+    tools: bool,
+    /// What to offer the user to ask in this folder. Empty if it is empty.
+    questions: Vec<&'static str>,
+}
+
 /// Starts a thread, in a project folder or as a plain chat. With `keep` it
-/// goes on with the current conversation. Returns whether it can use files.
+/// goes on with the current conversation.
 #[tauri::command(async)]
-fn open_thread(app: tauri::AppHandle, state: State<App>, folder: Option<PathBuf>, keep: bool) -> Reply<bool> {
+fn open_thread(app: tauri::AppHandle, state: State<App>, folder: Option<PathBuf>, keep: bool) -> Reply<Opened> {
     let _one = state.changing.lock().unwrap();
     let p = places(&app).map_err(text)?;
     let model = state.model.lock().unwrap().clone().ok_or("Choose a model first.")?;
@@ -251,7 +260,9 @@ fn open_thread(app: tauri::AppHandle, state: State<App>, folder: Option<PathBuf>
         (Arc::new(agent), tools)
     };
     *state.chat.lock().unwrap() = Some(chat);
+    let mut questions = Vec::new();
     if let (Some(f), true) = (folder, tools) {
+        questions = project::skill_for(&f).map(|s| s.questions).unwrap_or_default();
         Settings::change(&p.data, |s| {
             s.folders.retain(|x| *x != f);
             s.folders.insert(0, f);
@@ -259,7 +270,7 @@ fn open_thread(app: tauri::AppHandle, state: State<App>, folder: Option<PathBuf>
         })
         .map_err(text)?;
     }
-    Ok(tools)
+    Ok(Opened { tools, questions })
 }
 
 fn close_chat(state: &App) {
@@ -293,9 +304,11 @@ fn recap(turns: &[(String, String)], limit: usize) -> String {
     format!("This is the conversation so far:\n\n{}\nGo on with it. The user's new message:\n\n", parts.join("\n"))
 }
 
-/// Returns how many files can be put back.
+/// Returns how many files can be put back. Without `text` the model says what
+/// the folder is about.
 #[tauri::command(async)]
-fn send(state: State<App>, text: String) -> Reply<usize> {
+fn send(state: State<App>, text: Option<String>) -> Reply<usize> {
+    let text = text.unwrap_or_else(|| project::INTRODUCE.into());
     let chat = chat(&state)?;
     let small = state.model.lock().unwrap().as_deref() == Some(apple::ID);
     let (message, reply) = {
