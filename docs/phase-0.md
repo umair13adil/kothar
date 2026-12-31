@@ -11,7 +11,7 @@ Checked on 30 December 2026 with llama.cpp b13837, goose 1.64.0 and MXC 1.3.0. "
 | Installer under 120 MB | Not built | Yes, 75 MB | Not tested |
 | Under 250 MB of memory when idle | Not measured | Yes, 192 MB | Not tested |
 
-The Mac checks were run by hand. GitHub has not run the Mac and Windows checks in `.github/workflows/phase-0.yml` yet, because of a billing block on the account.
+The Mac checks were run by hand. The automatic Mac and Windows checks in `.github/workflows/phase-0.yml` have not run yet.
 
 ## Ten file tasks
 
