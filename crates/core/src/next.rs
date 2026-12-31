@@ -12,6 +12,7 @@ use std::time::Duration;
 
 const MOST: usize = 3;
 const LONG: usize = 90;
+const ASKS: &str = "^[^?\\n]{8,85}[?؟？]$";
 
 /// How the user took to the last ones.
 #[derive(Clone, Copy, Debug, Default, serde::Deserialize)]
@@ -60,9 +61,10 @@ pub fn ask(at: &Endpoint, model: &str, question: &str, answer: &str, asked: &[St
     let can = if files { "It can read the user's files, change them, and make PDF, Word and Excel files." } else { "It can only answer in the chat. It cannot make files." };
     let text = format!(
         "A user asked an assistant this:\n{}\n\nThe assistant answered:\n{}\n\n{can}\n\n\
-         Write two or three short messages that this user would most likely send next, in the words of the user, to the assistant. \
-         Each one goes one step further than the answer: a gap in it, the cause, what to do about it, or something useful to make from it. \
-         Name the thing it is about, so that it can be understood alone. At most 10 words each. Do not repeat what was asked or answered.",
+         What would this user type next? Write two questions and one request to the assistant, each at most 10 words, in the language of the user. \
+         A question asks for something that the answer leaves open: a cause that it only guesses, a detail that it skips, or how to fix or check something. \
+         The request begins with a verb and names a thing for the assistant to do or make with this, right here in the chat. \
+         Name the exact thing each time, never \"it\" or \"this\". Do not ask what the answer already says.",
         cut(question, 600),
         cut(answer, 3_500)
     );
@@ -73,11 +75,17 @@ pub fn ask(at: &Endpoint, model: &str, question: &str, answer: &str, asked: &[St
         .send_json(json!({
             "model": model, "temperature": 0.4, "max_tokens": 200,
             "messages": [{ "role": "user", "content": text }],
-            "response_format": { "type": "json_schema", "json_schema": { "name": "next", "strict": true, "schema": { "type": "array", "minItems": 2, "maxItems": MOST, "items": { "type": "string" } } } },
+            "response_format": { "type": "json_schema", "json_schema": { "name": "next", "strict": true, "schema": {
+                "type": "object", "required": ["question", "other_question", "request"], "additionalProperties": false,
+                // Without the mark at the end, small models write headlines.
+                "properties": { "question": { "type": "string", "pattern": ASKS }, "other_question": { "type": "string", "pattern": ASKS }, "request": { "type": "string" } },
+            } } },
         }))?;
     let got: Value = got.body_mut().read_json()?;
     let list = got["choices"][0]["message"]["content"].as_str().context("no answer")?;
-    Ok(clean(serde_json::from_str(list)?, asked, &format!("{question} {answer}")))
+    let list: Value = serde_json::from_str(list)?;
+    let list = ["question", "other_question", "request"].iter().filter_map(|k| list[k].as_str().map(str::to_owned)).collect();
+    Ok(clean(list, asked, &format!("{question} {answer}")))
 }
 
 /// Leaves out what is too long for a button, twice there, or asked before.
