@@ -1,0 +1,6 @@
+/target
+/src-tauri/engines/*
+!/src-tauri/engines/.gitkeep
+/src-tauri/gen
+/models
+__pycache__

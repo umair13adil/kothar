@@ -1,0 +1,20 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "Kothar",
+  "version": "0.0.1",
+  "identifier": "app.kothar.desktop",
+  "build": { "frontendDist": "../ui" },
+  "app": {
+    "withGlobalTauri": true,
+    "windows": [{ "title": "Kothar", "width": 1040, "height": 780, "minWidth": 640, "minHeight": 520 }],
+    "security": { "csp": "default-src 'self'; connect-src ipc: http://ipc.localhost; style-src 'self'; font-src 'self'; img-src 'self'" }
+  },
+  "bundle": {
+    "active": true,
+    "targets": ["dmg", "nsis"],
+    "icon": ["icons/icon.png", "icons/icon.icns", "icons/icon.ico"],
+    "resources": { "engines/": "engines/" },
+    "macOS": { "minimumSystemVersion": "15.0", "signingIdentity": "-", "hardenedRuntime": false },
+    "windows": { "nsis": { "installMode": "currentUser" } }
+  }
+}

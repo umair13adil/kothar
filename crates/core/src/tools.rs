@@ -1,0 +1,444 @@
+//! The tools the agent works with, served over MCP on stdin and stdout.
+//!
+//! Kothar brings its own instead of using goose's, for three reasons: every
+//! path is checked against the thread's folder, the approval card can work out
+//! the exact change beforehand with the same code that makes it, and any other
+//! agent that speaks ACP gets the same tools and the same limits.
+
+use crate::approvals::Approvals;
+use anyhow::{bail, Context, Result};
+use serde_json::{json, Value};
+use std::io::{BufRead, Write};
+use std::path::{Component, Path, PathBuf};
+
+const MAX_READ: usize = 60_000;
+const MAX_LISTED: usize = 400;
+const COMMAND_SECS: u32 = 120;
+
+/// A file change, worked out but not made.
+#[derive(Clone, Debug, PartialEq, serde::Serialize)]
+pub struct Change {
+    pub path: PathBuf,
+    /// `None` if the file is new.
+    pub before: Option<String>,
+    /// `None` if the file goes away.
+    pub after: Option<String>,
+}
+
+/// Windows' canonical paths start with `\\?\`, which many programs reject.
+pub fn plain(path: PathBuf) -> PathBuf {
+    #[cfg(windows)]
+    {
+        let text = path.to_string_lossy();
+        if let Some(rest) = text.strip_prefix(r"\\?\") {
+            if !rest.starts_with("UNC") {
+                return PathBuf::from(rest);
+            }
+        }
+    }
+    path
+}
+
+pub fn canonical_root(root: &Path) -> Result<PathBuf> {
+    let root = std::fs::canonicalize(root)
+        .with_context(|| format!("no such folder: {}", root.display()))?;
+    if !root.is_dir() {
+        bail!("{} is not a folder", root.display());
+    }
+    Ok(plain(root))
+}
+
+/// Turns what the model wrote into a real path inside `root`, or refuses.
+/// Links are followed first, so a link cannot lead out of the folder.
+pub fn inside(root: &Path, given: &str) -> Result<PathBuf> {
+    let joined = root.join(given);
+    if joined.components().any(|c| c == Component::ParentDir) {
+        bail!("{given}: use a path inside the folder, without \"..\"");
+    }
+    #[cfg(windows)]
+    if given.trim_start_matches(|c: char| c.is_ascii_alphabetic()).matches(':').count()
+        > usize::from(Path::new(given).is_absolute())
+    {
+        bail!("{given}: not a plain file name"); // alternate data streams
+    }
+    // The file may be new, so resolve the closest part that exists.
+    let mut existing = joined.as_path();
+    let mut rest = Vec::new();
+    while existing.symlink_metadata().is_err() {
+        rest.push(existing.file_name().context("not a valid path")?.to_owned());
+        existing = existing.parent().context("not a valid path")?;
+    }
+    let mut real = plain(std::fs::canonicalize(existing)?);
+    real.extend(rest.iter().rev());
+    if !real.starts_with(root) {
+        bail!("{given} is outside the folder");
+    }
+    Ok(real)
+}
+
+fn text_arg<'a>(args: &'a Value, name: &str) -> Result<&'a str> {
+    args[name].as_str().with_context(|| format!("\"{name}\" is missing"))
+}
+
+fn read_text(path: &Path) -> Result<Option<String>> {
+    match std::fs::read(path) {
+        Ok(b) => match String::from_utf8(b) {
+            Ok(s) => Ok(Some(s)),
+            Err(_) => bail!("{} is not a text file", path.display()),
+        },
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e).with_context(|| format!("could not read {}", path.display())),
+    }
+}
+
+/// Works out what `tool` would change. The approval card and the tool itself
+/// both use this, so what is shown is what is done.
+pub fn plan(root: &Path, tool: &str, args: &Value) -> Result<Vec<Change>> {
+    match tool {
+        "write_file" => {
+            let path = inside(root, text_arg(args, "path")?)?;
+            let before = read_text(&path)?;
+            let after = Some(text_arg(args, "content")?.to_owned());
+            Ok(vec![Change { path, before, after }])
+        }
+        "edit_file" => {
+            let given = text_arg(args, "path")?;
+            let path = inside(root, given)?;
+            let Some(before) = read_text(&path)? else { bail!("{given} does not exist") };
+            let mut find = text_arg(args, "find")?.to_owned();
+            let mut replace = text_arg(args, "replace")?.to_owned();
+            if find.is_empty() {
+                bail!("\"find\" is empty");
+            }
+            // Models write \n even when the file uses Windows line ends.
+            if before.contains("\r\n") && !find.contains('\r') {
+                find = find.replace('\n', "\r\n");
+                replace = replace.replace("\r\n", "\n").replace('\n', "\r\n");
+            }
+            match before.matches(&find).count() {
+                0 => bail!("the text in \"find\" is not in {given}. Read the file and copy it exactly"),
+                1 => {}
+                n => bail!("the text in \"find\" is in {given} {n} times. Include more of the text around it"),
+            }
+            let after = Some(before.replacen(&find, &replace, 1));
+            Ok(vec![Change { path, before: Some(before), after }])
+        }
+        "move_file" => {
+            let from = inside(root, text_arg(args, "from")?)?;
+            let to = inside(root, text_arg(args, "to")?)?;
+            if !from.is_file() {
+                bail!("{} is not a file", text_arg(args, "from")?);
+            }
+            if to.symlink_metadata().is_ok() {
+                bail!("{} already exists", text_arg(args, "to")?);
+            }
+            // Contents stay out: a moved file may be large or not text.
+            Ok(vec![
+                Change { path: from, before: None, after: None },
+                Change { path: to, before: None, after: None },
+            ])
+        }
+        _ => bail!("{tool} does not change files"),
+    }
+}
+
+pub fn call(root: &Path, approvals: &Approvals, tool: &str, args: &Value) -> Result<String> {
+    match tool {
+        "list_files" => {
+            let dir = inside(root, args["path"].as_str().unwrap_or("."))?;
+            let mut out = Vec::new();
+            list(root, &dir, 0, &mut out)?;
+            Ok(if out.is_empty() { "The folder is empty.".into() } else { out.join("\n") })
+        }
+        "read_file" => {
+            let given = text_arg(args, "path")?;
+            let Some(mut text) = read_text(&inside(root, given)?)? else { bail!("{given} does not exist") };
+            if text.len() > MAX_READ {
+                let mut end = MAX_READ;
+                while !text.is_char_boundary(end) {
+                    end -= 1;
+                }
+                text.truncate(end);
+                text.push_str("\n(the rest of the file is not shown)");
+            }
+            Ok(text)
+        }
+        "write_file" | "edit_file" => {
+            let changes = plan(root, tool, args)?;
+            need_approval(approvals, tool, args, &changes)?;
+            for c in changes {
+                if let Some(dir) = c.path.parent() {
+                    std::fs::create_dir_all(dir)?;
+                }
+                std::fs::write(&c.path, c.after.unwrap_or_default())?;
+            }
+            Ok("Done.".into())
+        }
+        "move_file" => {
+            let c = plan(root, tool, args)?;
+            need_approval(approvals, tool, args, &c)?;
+            if let Some(dir) = c[1].path.parent() {
+                std::fs::create_dir_all(dir)?;
+            }
+            std::fs::rename(&c[0].path, &c[1].path)?;
+            Ok("Done.".into())
+        }
+        "run_command" => {
+            let command = text_arg(args, "command")?;
+            need_approval(approvals, tool, args, &[])?;
+            let out = crate::sandbox::run(root, command, COMMAND_SECS)?;
+            let mut text = out.text;
+            if text.len() > MAX_READ {
+                let mut start = text.len() - MAX_READ;
+                while !text.is_char_boundary(start) {
+                    start += 1;
+                }
+                text = text.split_off(start);
+            }
+            match out.code {
+                Some(0) if text.trim().is_empty() => Ok("Done, with no output.".into()),
+                Some(0) => Ok(text),
+                Some(c) => bail!("exit code {c}\n{text}"),
+                None => bail!("{text}"),
+            }
+        }
+        _ => bail!("no tool called {tool}"),
+    }
+}
+
+fn need_approval(approvals: &Approvals, tool: &str, args: &Value, changes: &[Change]) -> Result<()> {
+    if !approvals.use_up(tool, args, changes) {
+        bail!("the user has not approved this, or the file changed since. Try again");
+    }
+    Ok(())
+}
+
+fn list(root: &Path, dir: &Path, depth: usize, out: &mut Vec<String>) -> Result<()> {
+    let mut entries: Vec<_> = std::fs::read_dir(dir)?.flatten().collect();
+    entries.sort_by_key(|e| e.file_name());
+    for e in entries {
+        if out.len() >= MAX_LISTED {
+            if out.last().is_some_and(|l| !l.starts_with('(')) {
+                out.push("(more files are not shown)".into());
+            }
+            return Ok(());
+        }
+        let name = e.file_name().to_string_lossy().into_owned();
+        if matches!(name.as_str(), ".git" | "node_modules" | "target" | ".DS_Store") {
+            continue;
+        }
+        let path = e.path();
+        let shown = path.strip_prefix(root).unwrap_or(&path).to_string_lossy().replace('\\', "/");
+        // `file_type` does not follow links, so a linked folder is not entered.
+        if e.file_type()?.is_dir() {
+            out.push(format!("{shown}/"));
+            if depth < 4 {
+                list(root, &path, depth + 1, out)?;
+            }
+        } else {
+            out.push(shown);
+        }
+    }
+    Ok(())
+}
+
+fn definitions(commands: bool) -> Value {
+    let tool = |name: &str, about: &str, fields: &[(&str, &str)], required: &[&str], read: bool| {
+        let props: serde_json::Map<String, Value> = fields
+            .iter()
+            .map(|(n, d)| ((*n).into(), json!({ "type": "string", "description": d })))
+            .collect();
+        json!({
+            "name": name,
+            "description": about,
+            "inputSchema": { "type": "object", "properties": props, "required": required },
+            "annotations": { "readOnlyHint": read, "openWorldHint": false },
+        })
+    };
+    let mut list = vec![
+        tool("list_files", "List the files in the folder.", &[("path", "A folder inside it. Leave out for all.")], &[], true),
+        tool("read_file", "Read a text file.", &[("path", "File to read")], &["path"], true),
+        tool(
+            "edit_file",
+            "Change part of a file: replace one piece of text that appears exactly once.",
+            &[("path", "File to change"), ("find", "Exact text now in the file"), ("replace", "Text to put there")],
+            &["path", "find", "replace"],
+            false,
+        ),
+        tool(
+            "write_file",
+            "Create a file, or replace everything in it.",
+            &[("path", "File to write"), ("content", "All of its text")],
+            &["path", "content"],
+            false,
+        ),
+        tool("move_file", "Rename or move a file.", &[("from", "File now"), ("to", "New path")], &["from", "to"], false),
+    ];
+    if commands {
+        let about = if cfg!(windows) {
+            "Run a Windows cmd.exe command in the folder. It has no internet access."
+        } else {
+            "Run a shell command in the folder. It has no internet access."
+        };
+        list.push(tool("run_command", about, &[("command", "The command")], &["command"], false));
+    }
+    Value::Array(list)
+}
+
+/// Answers MCP requests until the input closes.
+pub fn serve_stdio(root: &Path, approvals: &Path) -> Result<()> {
+    let root = canonical_root(root)?;
+    let approvals = Approvals(approvals.to_owned());
+    // Without a working sandbox there are no commands, only approved edits.
+    let commands = match crate::sandbox::check() {
+        Ok(()) => true,
+        Err(e) => {
+            eprintln!("file-tools: commands are off: {e:#}");
+            false
+        }
+    };
+    let mut out = std::io::stdout();
+    for line in std::io::stdin().lock().lines() {
+        let line = line?;
+        if line.trim().is_empty() {
+            continue;
+        }
+        let Ok(msg) = serde_json::from_str::<Value>(&line) else { continue };
+        let Some(id) = msg.get("id").filter(|v| !v.is_null()) else { continue };
+        let params = &msg["params"];
+        let result = match msg["method"].as_str().unwrap_or("") {
+            "initialize" => Ok(json!({
+                "protocolVersion": params["protocolVersion"].as_str().unwrap_or("2025-06-18"),
+                "capabilities": { "tools": {} },
+                "serverInfo": { "name": "kothar", "version": env!("CARGO_PKG_VERSION") },
+            })),
+            "ping" => Ok(json!({})),
+            "tools/list" => Ok(json!({ "tools": definitions(commands) })),
+            "tools/call" => {
+                let name = params["name"].as_str().unwrap_or("");
+                let (text, failed) = if name == "run_command" && !commands {
+                    ("Commands are not available on this computer.".into(), true)
+                } else {
+                    match call(&root, &approvals, name, &params["arguments"]) {
+                        Ok(t) => (t, false),
+                        Err(e) => (format!("{e:#}"), true),
+                    }
+                };
+                Ok(json!({ "content": [{ "type": "text", "text": text }], "isError": failed }))
+            }
+            other => Err(json!({ "code": -32601, "message": format!("no method {other}") })),
+        };
+        let reply = match result {
+            Ok(r) => json!({ "jsonrpc": "2.0", "id": id, "result": r }),
+            Err(e) => json!({ "jsonrpc": "2.0", "id": id, "error": e }),
+        };
+        writeln!(out, "{reply}")?;
+        out.flush()?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn folder() -> (tempfile::TempDir, PathBuf) {
+        let t = tempfile::tempdir().unwrap();
+        std::fs::create_dir(t.path().join("work")).unwrap();
+        std::fs::write(t.path().join("private.txt"), "secret").unwrap();
+        let root = canonical_root(&t.path().join("work")).unwrap();
+        (t, root)
+    }
+
+    /// Approves the call the way the app does, then makes it.
+    fn approved(root: &Path, tool: &str, args: Value) -> Result<String> {
+        let approvals = Approvals::fresh(root.parent().unwrap().join("approvals"))?;
+        approvals.record(tool, &args, &plan(root, tool, &args)?)?;
+        call(root, &approvals, tool, &args)
+    }
+
+    #[test]
+    fn nothing_changes_without_its_own_approval() {
+        let (t, root) = folder();
+        let approvals = Approvals::fresh(t.path().join("approvals")).unwrap();
+        let file = root.join("a.txt");
+        std::fs::write(&file, "one").unwrap();
+        let args = json!({"path":"a.txt","content":"two"});
+        assert!(call(&root, &approvals, "write_file", &args).is_err());
+
+        // Approved, but the file changed after the user looked at it.
+        approvals.record("write_file", &args, &plan(&root, "write_file", &args).unwrap()).unwrap();
+        std::fs::write(&file, "changed").unwrap();
+        assert!(call(&root, &approvals, "write_file", &args).is_err());
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "changed");
+
+        // Back as it was: the approval fits, once.
+        std::fs::write(&file, "one").unwrap();
+        call(&root, &approvals, "write_file", &args).unwrap();
+        std::fs::write(&file, "one").unwrap();
+        assert!(call(&root, &approvals, "write_file", &args).is_err());
+
+        assert!(call(&root, &approvals, "run_command", &json!({"command":"echo hi"})).is_err());
+    }
+
+    #[test]
+    fn paths_stay_inside() {
+        let (t, root) = folder();
+        std::fs::create_dir(root.join("sub")).unwrap();
+        let outside = t.path().join("private.txt");
+        for bad in ["../private.txt", "sub/../../private.txt", outside.to_str().unwrap()] {
+            assert!(inside(&root, bad).is_err(), "{bad}");
+        }
+        for good in ["a.txt", "sub/new/b.txt", root.join("c.txt").to_str().unwrap()] {
+            assert!(inside(&root, good).is_ok(), "{good}");
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn data_streams_are_refused() {
+        let (_t, root) = folder();
+        assert!(inside(&root, "a.txt:hidden").is_err());
+        assert!(inside(&root, "C:a.txt").is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn links_do_not_lead_out() {
+        let (t, root) = folder();
+        std::os::unix::fs::symlink(t.path(), root.join("up")).unwrap();
+        std::os::unix::fs::symlink(t.path().join("missing"), root.join("dangling")).unwrap();
+        assert!(inside(&root, "up/private.txt").is_err());
+        assert!(inside(&root, "up/new.txt").is_err());
+        assert!(inside(&root, "dangling").is_err());
+    }
+
+    #[test]
+    fn edit_needs_one_match() {
+        let (_t, root) = folder();
+        std::fs::write(root.join("a.txt"), "one two one").unwrap();
+        let edit = |find: &str| approved(&root, "edit_file", json!({"path":"a.txt","find":find,"replace":"X"}));
+        assert!(edit("one").is_err());
+        assert!(edit("three").is_err());
+        edit("two").unwrap();
+        assert_eq!(std::fs::read_to_string(root.join("a.txt")).unwrap(), "one X one");
+    }
+
+    #[test]
+    fn windows_line_ends_survive() {
+        let (_t, root) = folder();
+        std::fs::write(root.join("a.txt"), "a\r\nb\r\nc\r\n").unwrap();
+        approved(&root, "edit_file", json!({"path":"a.txt","find":"a\nb","replace":"x\ny"})).unwrap();
+        assert_eq!(std::fs::read_to_string(root.join("a.txt")).unwrap(), "x\r\ny\r\nc\r\n");
+    }
+
+    #[test]
+    fn move_does_not_overwrite() {
+        let (_t, root) = folder();
+        std::fs::write(root.join("a.txt"), "a").unwrap();
+        std::fs::write(root.join("b.txt"), "b").unwrap();
+        assert!(approved(&root, "move_file", json!({"from":"a.txt","to":"b.txt"})).is_err());
+        approved(&root, "move_file", json!({"from":"a.txt","to":"sub/c.txt"})).unwrap();
+        assert!(root.join("sub/c.txt").is_file());
+    }
+}

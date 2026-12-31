@@ -1,0 +1,28 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width">
+<title>Kothar</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header>
+  <span class="logo">kothar</span>
+  <button id="pick-models" class="soft">Choose model folder</button>
+  <select id="model" aria-label="Model" hidden></select>
+  <button id="pick-folder" class="soft" hidden>Choose work folder</button>
+</header>
+<main>
+  <h1 id="title">Pick a model to start</h1>
+  <p id="where">Choose the folder that holds your model files (.gguf).</p>
+  <div id="chat" role="log" aria-live="polite"></div>
+</main>
+<form id="composer">
+  <input id="text" aria-label="Message" placeholder="Ask Kothar to change something in the folder" autocomplete="off" disabled>
+  <button id="stop" type="button" class="soft" hidden>Stop</button>
+  <button id="send" disabled>Send</button>
+</form>
+<script src="main.js"></script>
+</body>
+</html>

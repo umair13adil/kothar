@@ -1,0 +1,4 @@
+# mxc-sdk can be built to send diagnostic data to Microsoft. An empty value
+# builds it without that routing. `force` wins over a value on the machine.
+[env]
+MXC_TELEMETRY_COMPONENT_PATH = { value = "", force = true }
