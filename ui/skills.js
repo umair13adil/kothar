@@ -181,7 +181,8 @@ async function lookAt(from) {
     const { skill: s, others } = await invoke("look_at_skill", { from });
     const box = el("div", "found");
     box.append(el("h3", "", s.title), el("p", "", s.about), touches(s));
-    if (others) box.append(el("p", "muted", `${others === 1 ? "1 other file comes" : `${others} other files come`} with it. Kothar uses only the instructions, so a skill that needs its own programs will not work fully.`));
+    const extra = others ? `${others === 1 ? "1 other file comes" : `${others} other files come`} with it. ` : "";
+    box.append(el("p", "muted", `${extra}Kothar uses only the instructions. If the skill needs programs of its own, those are left out.`));
     const text = el("pre", "", s.text);
     text.tabIndex = 0;
     text.setAttribute("aria-label", "What it tells the model");
