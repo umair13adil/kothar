@@ -72,7 +72,30 @@ struct Waiting {
     proposal: Proposal,
 }
 
+/// What happened since the last message.
+#[derive(Default)]
+struct Turn {
+    said: String,
+    /// A change or command was put to the user, or the user stopped it.
+    acted: bool,
+    /// Changes that did not fit the file, to notice a model that goes in circles.
+    failed: Vec<Value>,
+}
+
+impl Turn {
+    /// The model says it changed something, or tried to, and nothing came of it.
+    fn claims_a_change(&self) -> bool {
+        let said = self.said.to_lowercase();
+        let claims = [
+            "i have ", "i've ", "has been ", "have been ", "is now ", "now has ", "are now ", "i will ", "i'll ", "corrected content",
+            "updated content", "corrected version", "updated version", "already sorted",
+        ];
+        !self.acted && (!self.failed.is_empty() || claims.iter().any(|c| said.contains(c)))
+    }
+}
+
 struct Shared {
+    turn: Mutex<Turn>,
     root: PathBuf,
     approvals: Approvals,
     stdin: Mutex<Option<ChildStdin>>,
@@ -94,21 +117,21 @@ pub struct Agent {
 }
 
 const SYSTEM_PROMPT: &str = "\
-You are Kothar, a senior engineer and assistant. You work inside one folder on the user's computer, and you can open every file in it with your tools.
+You are Kothar, a senior engineer and assistant. You work inside one folder on the user's computer, with tools that open and change its files.
 
-How to work
+When the user asks for a change
+- Do the work with your tools. Do not only describe it: new text in your answer changes no file.
+- Read a file before you change it. To change part of a file use edit_file. Use write_file only for a new file or a full rewrite.
+- Change only what the user asked for. The app shows the user each change and asks them, so do not ask for permission in text.
+- When you are done, say in one or two sentences what is different now.
+
+When the user asks a question
 - \"The project\", \"it\", \"the app\" and \"here\" mean this folder. Never ask the user for something you can find in the files.
-- An overview of the folder is below. If it answers the question, answer right away. If not, open the few files that matter first: search_files finds a name, read_file opens it. Paths are relative to the folder.
-- Say only what you saw in the overview or in a file. If you are not sure, open the file. Never describe code you have not seen, and do not guess with words like \"seems\", \"likely\" or \"possibly\".
-- Read a file before you change it. Change part of it with edit_file, and use write_file only for a new file or a full rewrite. Change only what the user asked for.
-- The app shows the user each change and asks them, so do not ask for permission in text.
+- Say only what you saw in the overview below or in a file. If you have not seen it, find it with search_files and open it with read_file. Do not guess.
+- Start with the answer, in two to five sentences or at most five points. No introduction, and no offer to help at the end.
+- Say what things do and why they matter. Do not go through the folders or files one by one.
 
-How to answer
-- Start with the answer. No introduction, and no closing offer to help.
-- Be short: two to five sentences, or a list of at most five points. Give more only when asked.
-- Say what things do and why they matter. Never go through the folders or files one by one unless asked.
-- Name a file only when it helps the user find something, such as `src/main.rs`.
-- After a change, say in one or two sentences what is different now.
+Paths are relative to the folder.
 ";
 
 const CHAT_PROMPT: &str = "\
@@ -117,6 +140,8 @@ You are Kothar, a friendly assistant that runs on the user's own computer.
 - Start with the answer, and keep it short unless the user wants more. Write code in full when asked for it.
 - You cannot see files or run programs in this chat. If the user wants that, tell them to open a project folder in Kothar.
 ";
+
+const HOME: &str = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
 
 fn project_prompt(root: &Path) -> String {
     let overview = crate::project::overview(root);
@@ -165,7 +190,15 @@ impl Agent {
                 cmd.env_remove(&name);
             }
         }
-        cmd.env("GOOSE_PATH_ROOT", &cfg.home)
+        // goose reads the skills and plugins that other agents keep in the home
+        // folder and has no switch for it. They have nothing to do with the
+        // user's question, and small models lose their way in them. So goose
+        // gets an empty home folder, and only the tools get the real one.
+        let empty = cfg.home.join("home");
+        std::fs::create_dir_all(&empty)?;
+        let real_home = std::env::var(HOME).unwrap_or_default();
+        cmd.env(HOME, &empty)
+            .env("GOOSE_PATH_ROOT", &cfg.home)
             .env("GOOSE_DISABLE_KEYRING", "true")
             .env("GOOSE_TELEMETRY_OFF", "true")
             .env("GOOSE_DISABLE_SESSION_NAMING", "true")
@@ -198,6 +231,7 @@ impl Agent {
             asks: Default::default(),
             names: Default::default(),
             undo: Default::default(),
+            turn: Default::default(),
             on_event: Box::new(on_event),
         });
         let reader = Arc::clone(&shared);
@@ -221,13 +255,23 @@ impl Agent {
         )?;
         let servers = if cfg.tools {
             json!([{ "name": "kothar", "command": cfg.helper,
-                     "args": ["file-tools", root, approvals.0], "env": [] }])
+                     "args": ["file-tools", root, approvals.0], "env": [{ "name": HOME, "value": real_home }] }])
         } else {
             json!([])
         };
         let session = agent.request("session/new", json!({ "cwd": root, "mcpServers": servers }), short)?;
         agent.session = session["sessionId"].as_str().context("the agent gave no session")?.to_owned();
         Ok(agent)
+    }
+
+    fn turn(&self, text: &str) -> Result<()> {
+        *self.shared.turn.lock().unwrap() = Turn::default();
+        let prompt = json!([{ "type": "text", "text": text }]);
+        let end = self.request("session/prompt", json!({ "sessionId": self.session, "prompt": prompt }), None)?;
+        if end["stopReason"] == "cancelled" {
+            self.shared.turn.lock().unwrap().acted = true;
+        }
+        Ok(())
     }
 
     fn request(&self, method: &str, params: Value, limit: Option<Duration>) -> Result<Value> {
@@ -246,21 +290,41 @@ impl Agent {
 impl Chat for Agent {
     fn prompt(&self, text: &str) -> Result<()> {
         *self.shared.undo.lock().unwrap() = Undo::default();
+        let asked = text;
         let mut text = text.to_owned();
         if self.tools {
             let places = crate::project::related(&self.shared.root, &text);
-            if !places.is_empty() {
+            let change = crate::project::asks_for_a_change(asked);
+            if change {
+                // Small models that can already see the text like to answer
+                // with a new text, and say that it is done.
+                text += "\n\n(Added by the app: if this asks for a change to files, first call read_file, then make the change with edit_file, write_file or move_file.";
+                if !places.is_empty() {
+                    text += &format!(" These files may matter:\n{places}");
+                }
+                text += ")";
+            } else if !places.is_empty() {
                 text += &format!(
                     "\n\n(Added by the app: these places in the project may matter. They are parts of files. \
                      If they do not answer the question, use search_files or read_file before you answer.)\n{places}"
                 );
             }
         }
-        self.request(
-            "session/prompt",
-            json!({ "sessionId": self.session, "prompt": [{ "type": "text", "text": text }] }),
-            None,
-        )?;
+        self.turn(&text)?;
+        // Small models at times say that they changed a file and did not.
+        let said = self.shared.turn.lock().unwrap().claims_a_change();
+        if self.tools && said && crate::project::asks_for_a_change(asked) {
+            let note = "No file has changed yet, so Kothar asks the model to do it.";
+            (self.shared.on_event)(Event::Note { text: note.into() });
+            self.turn(
+                "(From the app: no file was changed, because your last answer did not call a tool that worked. Call edit_file \
+                 now. Put the exact text that is in the file now in \"find\", and the new text in \"replace\".)",
+            )?;
+            if self.shared.turn.lock().unwrap().claims_a_change() {
+                let note = "Still no file has changed. Try saying which file to change, or use a larger model.";
+                (self.shared.on_event)(Event::Note { text: note.into() });
+            }
+        }
         Ok(())
     }
 
@@ -377,6 +441,7 @@ impl Shared {
         match u["sessionUpdate"].as_str() {
             Some("agent_message_chunk") => {
                 if let Some(t) = u["content"]["text"].as_str() {
+                    self.turn.lock().unwrap().said += t;
                     (self.on_event)(Event::Text { text: t.into() });
                 }
             }
@@ -390,6 +455,13 @@ impl Shared {
         }
     }
 
+    /// How often this change has failed in this turn, with this time.
+    fn same_again(&self, args: &Value) -> usize {
+        let failed = &mut self.turn.lock().unwrap().failed;
+        failed.push(args.clone());
+        failed.iter().filter(|a| *a == args).count()
+    }
+
     fn on_permission(&self, id: &Value, params: &Value) {
         let args = params["toolCall"]["rawInput"].clone();
         let id_text = params["toolCall"]["toolCallId"].as_str().unwrap_or("");
@@ -398,9 +470,23 @@ impl Shared {
         let tool = full.strip_prefix("kothar__").unwrap_or("");
         (self.on_event)(Event::Tool { name: full.clone(), args: args.clone() });
         let allow = match decide(&self.root, tool, &args) {
-            Decision::Allow => true,
+            Decision::Allow => {
+                // A change that comes here without a question does not fit the
+                // file. The tool tells the model, but not without end.
+                let change = matches!(tool, "write_file" | "edit_file" | "move_file");
+                if change && self.same_again(&args) >= 3 {
+                    self.turn.lock().unwrap().acted = true;
+                    let note = "Kothar stopped the model, because it kept trying the same change that does not fit the file.";
+                    (self.on_event)(Event::Note { text: note.into() });
+                    let _ = self.reply(id, json!({ "outcome": { "outcome": "cancelled" } }));
+                    let _ = self.send(&json!({ "jsonrpc": "2.0", "method": "session/cancel", "params": { "sessionId": params["sessionId"] } }));
+                    return;
+                }
+                true
+            }
             Decision::Refuse => false,
             Decision::Ask(proposal) => {
+                self.turn.lock().unwrap().acted = true;
                 static NEXT: AtomicU64 = AtomicU64::new(1);
                 let ask = NEXT.fetch_add(1, Ordering::Relaxed);
                 self.asks.lock().unwrap().insert(

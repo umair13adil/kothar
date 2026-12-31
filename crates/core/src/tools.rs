@@ -121,6 +121,9 @@ pub fn plan(root: &Path, tool: &str, args: &Value) -> Result<Vec<Change>> {
                 replace = replace.replace("\r\n", "\n").replace('\n', "\r\n");
             }
             match before.matches(&find).count() {
+                0 if before.len() < 2_000 => {
+                    bail!("the text in \"find\" is not in {given}. This is the file now:\n{before}\nCall edit_file again and copy the text exactly")
+                }
                 0 => bail!("the text in \"find\" is not in {given}. Read the file and copy it exactly"),
                 1 => {}
                 n => bail!("the text in \"find\" is in {given} {n} times. Include more of the text around it"),

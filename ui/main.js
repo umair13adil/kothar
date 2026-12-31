@@ -570,6 +570,7 @@ listen("agent", ({ payload: e }) => {
   } else if (e.type === "replace") {
     write(() => e.text);
   } else if (e.type === "note") {
+    bubble = null;
     add(el("p", "note", e.text));
   } else if (e.type === "tool") {
     bubble = null;

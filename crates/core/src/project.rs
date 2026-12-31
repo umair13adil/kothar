@@ -8,8 +8,8 @@ use crate::tools;
 use std::collections::BTreeMap;
 use std::path::Path;
 
-/// About 2,500 tokens. Everything here is read before the first answer.
-const MAX_CHARS: usize = 10_000;
+/// About 3,000 tokens. Everything here is read before the first answer.
+const MAX_CHARS: usize = 12_000;
 const MAX_OUTLINE: usize = 70;
 
 /// Written for agents by the people of the project. The first one found counts.
@@ -102,6 +102,11 @@ pub fn overview(root: &Path) -> String {
     let skill = pick(&files).expect("there are files");
     out += &format!("\nFolders and files:\n{}\n", outline(&files));
 
+    let code = code_files(&files);
+    if !code.is_empty() {
+        out += &format!("\nCode files:\n{code}\n");
+    }
+
     let read = |name: &str, max: usize| -> Option<String> {
         let text = std::fs::read_to_string(tools::inside(root, name).ok()?).ok()?;
         let text = text.trim();
@@ -119,8 +124,10 @@ pub fn overview(root: &Path) -> String {
     if let Some(name) = RULES.iter().find(|n| files.iter().any(|f| f == *n)) {
         add(name, 3_000);
     }
-    for name in documents(&files) {
-        add(name, 3_500);
+    if skill.name == "folder-code" || skill.name == "folder-website" {
+        for name in documents(&files) {
+            add(name, 3_500);
+        }
     }
     for name in files.iter().filter(|f| MANIFESTS.contains(&f.to_lowercase().as_str())).take(2) {
         add(name, 900);
@@ -130,11 +137,13 @@ pub fn overview(root: &Path) -> String {
             add(name, 1_500);
         }
     } else {
-        // The start of each file says what it is: a title, or the columns.
+        // The start of each file says what it is: a title, or the columns. Not
+        // more: a small model that sees all of a file answers with a new text
+        // instead of changing the file.
         let known = [".md", ".txt", ".rst", ".csv", ".tsv", ".jsonl", ".html"];
         let some: Vec<_> = files.iter().filter(|f| known.iter().any(|e| f.to_lowercase().ends_with(e))).take(20).collect();
         for name in &some {
-            add(name, 6_000 / some.len().max(4));
+            add(name, 200);
         }
         let closed = files.iter().filter(|f| [".pdf", ".docx", ".xlsx", ".pages", ".numbers"].iter().any(|e| f.to_lowercase().ends_with(e))).count();
         if closed > 0 {
@@ -227,6 +236,13 @@ pub fn related(root: &Path, question: &str) -> String {
     places.sort_by(|a, b| b.0.total_cmp(&a.0));
     let top = places.first().map_or(0.0, |p| p.0);
     let mut out = String::new();
+    if asks_for_a_change(question) {
+        // Only where to look. It has to read the file before it changes it.
+        for (_, name, start, _) in places.iter().take_while(|p| p.0 > top * 0.5).take(MAX_PLACES) {
+            out += &format!("{name}, near line {}\n", start + 1);
+        }
+        return out;
+    }
     for (_, name, start, text) in places.iter().take_while(|p| p.0 > top * 0.5).take(most) {
         let part: Vec<String> = text.lines().skip(start.saturating_sub((window - WINDOW) / 4)).take(window).map(|l| l.chars().take(160).collect()).collect();
         out += &format!("--- {name}, from line {} ---\n{}\n", start.saturating_sub((window - WINDOW) / 4) + 1, part.join("\n"));
@@ -258,6 +274,17 @@ fn where_it_starts(root: &Path, window: usize) -> String {
         out += &format!("--- {name}, from line 1 ---\n{}\n", part.join("\n"));
     }
     out
+}
+
+pub fn asks_for_a_change(question: &str) -> bool {
+    let verbs = [
+        "add", "change", "convert", "correct", "create", "delete", "edit", "fix", "implement", "insert", "make", "move", "put",
+        "refactor", "remove", "rename", "replace", "rewrite", "save", "set", "sort", "translate", "update", "write",
+    ];
+    let lower = question.to_lowercase();
+    let start = lower.split_whitespace().next().unwrap_or_default();
+    let asks = ["how", "what", "why", "where", "which", "who", "when", "does", "is", "are", "explain"];
+    question != INTRODUCE && !lower.contains("suggest") && !asks.contains(&start) && lower.split(|c: char| !c.is_alphanumeric()).any(|w| verbs.contains(&w))
 }
 
 fn keywords(question: &str) -> Vec<String> {
@@ -353,6 +380,22 @@ fn outline(files: &[String]) -> String {
     out.join("\n")
 }
 
+/// The names of the code files, by folder. Without them, a small model makes up
+/// names that sound right.
+fn code_files(files: &[String]) -> String {
+    let skip = ["html", "css", "sql", "sh"];
+    let mut folders = BTreeMap::<&str, Vec<&str>>::new();
+    for f in files {
+        let ext = f.rsplit_once('.').map_or("", |x| x.1);
+        if LANGUAGES.iter().any(|(e, _)| *e == ext) && !skip.contains(&ext) && !f.to_lowercase().contains("test") {
+            let (folder, name) = f.rsplit_once('/').unwrap_or((".", f));
+            folders.entry(folder).or_default().push(name);
+        }
+    }
+    let lines: Vec<_> = folders.iter().map(|(folder, names)| format!("{folder}: {}", names.join(", "))).collect();
+    cut(&lines.join("\n"), 3_000)
+}
+
 /// The start of a text, up to a whole line.
 fn cut(text: &str, max: usize) -> String {
     if text.len() <= max {
@@ -393,7 +436,7 @@ mod tests {
             (".gitignore", "secret.txt"),
             ("secret.txt", "do not show"),
         ]);
-        for want in ["Swift (2 files)", "App/Views/ (1 files)", "Adds up invoices.", "Use tabs.", "struct LedgerApp"] {
+        for want in ["Swift (2 files)", "App/Views/ (1 files)", "App/Views: Home.swift", "Adds up invoices.", "Use tabs.", "struct LedgerApp"] {
             assert!(o.contains(want), "{want} is missing in {o}");
         }
         assert!(!o.contains("do not show") && !o.contains("Not needed") && o.len() < MAX_CHARS + 500);
@@ -428,6 +471,7 @@ mod tests {
         assert_eq!(related(&root, "What is this project about?"), "");
         assert_eq!(related(&root, "Thanks!"), "");
         assert_eq!(related(&root, INTRODUCE), "");
+        assert!(asks_for_a_change("Please rename a.txt to b.txt") && !asks_for_a_change("How do I add a page?"));
         let (t, _) = project(&[("tests.txt", "x"), ("util.py", "def add(a, b):\n    return a - b\n")]);
         let r = related(&tools::canonical_root(t.path()).unwrap(), "Find a bug and suggest a fix");
         assert!(r.contains("return a - b"), "{r}");
