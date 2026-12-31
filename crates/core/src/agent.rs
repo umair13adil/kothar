@@ -301,11 +301,13 @@ impl Agent {
     fn work(&self, earlier: &str, asked: &str) -> Result<()> {
         let mut text = format!("{earlier}{asked}");
         let steps = &self.shared.steps;
+        let mut unread = None;
         let mut given: Vec<_> = (!earlier.is_empty()).then(|| ("Earlier in this thread".into(), earlier.into())).into_iter().collect();
         if !self.tools {
             steps.message(asked, None, &given);
         } else {
             let places = crate::project::related(&self.shared.root, asked);
+            unread = crate::project::unread_note(&places);
             let change = crate::project::asks_for_a_change(asked);
             given.extend(crate::project::parts(&places));
             if asked == crate::project::INTRODUCE {
@@ -334,6 +336,10 @@ impl Agent {
         let said = self.shared.turn.lock().unwrap().claims_a_change();
         if !self.tools || !crate::project::asks_for_a_change(asked) {
             steps.model_ended();
+            let stopped = self.shared.turn.lock().unwrap().acted;
+            if let (Some(note), false) = (unread, stopped) {
+                (self.shared.on_event)(Event::Note { text: note });
+            }
         } else if !said {
             let files = self.shared.undo.lock().unwrap().len();
             let title = match files {

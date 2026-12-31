@@ -384,7 +384,7 @@ fn all_papers(root: &Path, question: &str) -> Option<String> {
         out += &format!("\nALREADY PAID, so nothing is left to pay for these:\n{paid}");
     }
     if !unread.is_empty() {
-        out += &format!("\nThese could not be read. You do not know what is in them, so never say that everything else is paid. Name them at the end of your answer, with the reason:\n{unread}");
+        out += &format!("\n{UNREAD} The app shows this list to the user under your answer, so do not repeat it. Never write \"the other invoices\": name each paid one.\n{unread}");
     }
     if !left.is_empty() {
         out += &format!("There was no room for these. Say that you did not look at them: {}\n", left.join(", "));
@@ -397,6 +397,16 @@ fn says_paid(text: &str) -> bool {
     let marks = ["paid on ", "paid in full", "payment received", "bezahlt am ", "betrag dankend erhalten", "payé le ", "pagado el "];
     let not = ["not paid", "unpaid", "be paid", "if paid", "when paid", "nicht bezahlt"];
     text.lines().map(|l| l.trim().to_lowercase()).any(|l| (l == "paid" || marks.iter().any(|m| l.contains(m))) && !not.iter().any(|n| l.contains(n)))
+}
+
+const UNREAD: &str = "These could not be read, so nobody knows what is in them.";
+
+/// What the user must know about papers that no answer can cover. It comes
+/// from the app: a small model likes to say that all the rest is paid.
+pub fn unread_note(found: &str) -> Option<String> {
+    let (_, list) = found.split_once(UNREAD)?;
+    let names: Vec<&str> = list.lines().filter_map(|l| Some(l.strip_prefix("- ")?.split_once(": ")?.0)).collect();
+    (!names.is_empty()).then(|| format!("Not checked, because Kothar could not read them: {}. They may still need your attention.", names.join(", ")))
 }
 
 /// A paper in few words: all of it, or how it starts and the lines with
@@ -662,6 +672,9 @@ mod tests {
             assert!(r.contains(want), "{want} is missing in {r}");
         }
         assert!(r.len() < 4_000);
+        let note = unread_note(&r).unwrap();
+        assert!(note.contains(": invoice-bad.pdf, invoice-old.pages, receipt-b.pages. They"), "{note}");
+        assert_eq!(unread_note("nothing"), None);
         assert!(!related(&root, "What does rechnung-17 say?").contains("in all"));
         assert_eq!(related(&root, "Thanks!"), "");
     }

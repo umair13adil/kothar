@@ -295,6 +295,7 @@ fn turn((agent, rx): &Talk, prompt: &str, limit: Duration, allow: impl Fn(&Propo
         }
         match rx.recv_timeout(Duration::from_millis(100)) {
             Ok(Event::Text { text }) => run.text += &text,
+            Ok(Event::Note { text }) => run.text += &format!("\n[Kothar: {text}]"),
             Ok(Event::Tool { name, .. }) => run.tools.push(name.replace("kothar__", "")),
             Ok(Event::Ask { id, proposal }) => {
                 run.asked += 1;
@@ -306,6 +307,7 @@ fn turn((agent, rx): &Talk, prompt: &str, limit: Duration, allow: impl Fn(&Propo
     done.join().expect("agent thread")?;
     run.text.extend(rx.try_iter().filter_map(|e| match e {
         Event::Text { text } => Some(text),
+        Event::Note { text } => Some(format!("\n[Kothar: {text}]")),
         _ => None,
     }));
     Ok(run)
