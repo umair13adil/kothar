@@ -29,11 +29,12 @@ pub fn request(socket: &Path, key: &str, path: &str, body: Option<&Value>, limit
     to.set_read_timeout(limit)?;
     let text = body.map(Value::to_string).unwrap_or_default();
     let method = if body.is_some() { "POST" } else { "GET" };
-    write!(
-        to,
+    // In one piece: `write!` on a socket sends each part of the text alone.
+    let ask = format!(
         "{method} {path} HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {key}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{text}",
         text.len()
-    )?;
+    );
+    to.write_all(ask.as_bytes())?;
     let mut from = BufReader::new(to);
     let mut line = String::new();
     from.read_line(&mut line)?;
