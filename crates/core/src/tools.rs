@@ -114,7 +114,11 @@ pub fn plan(root: &Path, tool: &str, args: &Value) -> Result<Vec<Change>> {
         "write_file" => {
             let path = inside(root, text_arg(args, "path")?)?;
             let before = read_text(&path)?;
-            let after = Some(text_arg(args, "content")?.to_owned());
+            let mut text = text_arg(args, "content")?.to_owned();
+            if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("csv")) {
+                text = even_rows(&text);
+            }
+            let after = Some(text);
             Ok(vec![Change { path, before, after }])
         }
         "edit_file" => {
@@ -159,6 +163,23 @@ pub fn plan(root: &Path, tool: &str, args: &Value) -> Result<Vec<Change>> {
         }
         _ => bail!("{tool} does not change files"),
     }
+}
+
+/// Small models like to end a row of a table with commas too many. Then the
+/// row is longer than the headings, and only those commas go.
+fn even_rows(csv: &str) -> String {
+    // Commas and line ends inside quotes do not count.
+    let cells = |l: &str| l.split('"').step_by(2).map(|p| p.matches(',').count()).sum::<usize>();
+    let most = cells(csv.lines().next().unwrap_or_default());
+    if csv.lines().any(|l| l.matches('"').count() % 2 == 1) {
+        return csv.into();
+    }
+    let row = |l: &str| {
+        let (text, end) = l.split_at(l.trim_end_matches(['\r', '\n']).len());
+        let spare = cells(text).saturating_sub(most).min(text.len() - text.trim_end_matches(',').len());
+        format!("{}{end}", &text[..text.len() - spare])
+    };
+    csv.split_inclusive('\n').map(row).collect()
 }
 
 pub fn call(reach: &Reach, approvals: &Approvals, tool: &str, args: &Value) -> Result<String> {
@@ -673,6 +694,12 @@ mod tests {
         assert_eq!(ask(&reach, "read_file", json!({ "path": "@memo.txt" })), "No fee in May");
         reach.sources.clear();
         assert!(super::call(&reach, &none, "read_file", &json!({ "path": base.join("memo.txt") })).is_err(), "taken away");
+    }
+
+    #[test]
+    fn rows_of_a_table_are_not_longer_than_its_headings() {
+        assert_eq!(even_rows("a,b,c\nx,1,,\r\ny,,,\n\"p,q\",2,3\nz,1,2,3"), "a,b,c\nx,1,\r\ny,,\n\"p,q\",2,3\nz,1,2,3");
+        assert_eq!(even_rows("a,b\n\"x\ny\",,,"), "a,b\n\"x\ny\",,,");
     }
 
     #[test]
