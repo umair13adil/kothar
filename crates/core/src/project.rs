@@ -809,6 +809,7 @@ mod tests {
         assert_eq!(related(&root, INTRODUCE, false), "");
         assert!(asks_for_a_change("Please rename a.txt to b.txt") && !asks_for_a_change("How do I add a page?"));
         assert!(asks_for_a_change("How many are there? Write the number in count.txt.") && asks_for_a_change("It should divide by 100. Repair it"));
+        assert!(asks_for_a_change("Set LIMIT to 20 in bot.py"));
         assert!(asks_for_a_change("Summarize meeting.md in summary.md.") && !asks_for_a_change("Summarize meeting.md."));
         assert!(!asks_for_a_change("Why does it fail? I tried to add a page."));
         let (t, _) = project(&[("tests.txt", "x"), ("util.py", "def add(a, b):\n    return a - b\n")]);

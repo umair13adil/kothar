@@ -154,6 +154,7 @@ impl Turn {
         let claims = [
             "i have ", "i've ", "has been ", "have been ", "is now ", "now has ", "are now ", "i will ", "i'll ", "corrected content",
             "updated content", "corrected version", "updated version", "already sorted",
+            "i changed ", "i updated ", "i set ", "i fixed ", "i corrected ", "i replaced ", "i added ", "i removed ", "i created ", "i wrote ", "i renamed ", "was changed", "was updated", "was replaced", "was corrected",
         ];
         !self.acted && (!self.failed.is_empty() || claims.iter().any(|c| said.contains(c)))
     }
@@ -1264,6 +1265,8 @@ mod tests {
         for no in ["I have created steps.pdf.", "If you want, I will create a file.", "Let me know if I should change it.", "I will not go into detail.", "It will create a file on start."] {
             assert!(!promises(no), "{no}");
         }
+        let says = |said: &str, acted| Turn { said: said.into(), acted, ..Default::default() }.claims_a_change();
+        assert!(says("I changed `LIMIT = 10` to `LIMIT = 20`.", false) && !says("I changed it.", true) && !says("The limit is 10.", false));
         let turn = |tail: &str, acted, stopped| Turn { tail: tail.into(), acted, stopped, ..Default::default() };
         assert!(turn("I will write it.", true, false).let_down() && !turn("I will write it.", true, true).let_down() && !turn("Done.", true, false).let_down());
     }
