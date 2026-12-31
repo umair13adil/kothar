@@ -6,10 +6,12 @@
 //! agent that speaks ACP gets the same tools and the same limits.
 
 use crate::approvals::Approvals;
+use crate::documents;
 use anyhow::{bail, Context, Result};
 use serde_json::{json, Value};
 use std::io::{BufRead, Write};
 use std::path::{Component, Path, PathBuf};
+use std::time::{Duration, Instant};
 
 /// One read must leave most of a small model's memory free.
 const MAX_READ: usize = 16_000;
@@ -96,10 +98,18 @@ fn read_text(path: &Path) -> Result<Option<String>> {
     }
 }
 
+/// Text in such a file would only make a broken document.
+fn not_text(name: &str) -> bool {
+    documents::is_document(name) || documents::is_closed(name)
+}
+
 /// Works out what `tool` would change. The approval card and the tool itself
 /// both use this, so what is shown is what is done.
 pub fn plan(root: &Path, tool: &str, args: &Value) -> Result<Vec<Change>> {
     match tool {
+        "write_file" | "edit_file" if not_text(args["path"].as_str().unwrap_or_default()) => {
+            bail!("Kothar can read but not write this kind of file. Write a .md or .csv file next to it instead")
+        }
         "write_file" => {
             let path = inside(root, text_arg(args, "path")?)?;
             let before = read_text(&path)?;
@@ -163,11 +173,16 @@ pub fn call(root: &Path, approvals: &Approvals, tool: &str, args: &Value) -> Res
         }
         "read_file" => {
             let given = text_arg(args, "path")?;
-            let Some(text) = read_text(&inside(root, given)?)? else { bail!("{given} does not exist") };
-            // Models send numbers both as numbers and as text.
-            let from = &args["from_line"];
-            let from = from.as_u64().or_else(|| from.as_str()?.trim().parse().ok()).unwrap_or(1).max(1);
-            Ok(part(&text, from as usize))
+            let path = inside(root, given)?;
+            if documents::is_document(given) && path.is_file() {
+                let from = line_number(&args["from_line"]);
+                return Ok(part(&documents::text(&path)?, from));
+            }
+            if documents::is_closed(given) {
+                bail!("Kothar cannot read this kind of file yet. Tell the user, and suggest saving it as PDF, .docx or .xlsx");
+            }
+            let Some(text) = read_text(&path)? else { bail!("{given} does not exist") };
+            Ok(part(&text, line_number(&args["from_line"])))
         }
         "write_file" | "edit_file" => {
             let changes = plan(root, tool, args)?;
@@ -210,6 +225,11 @@ pub fn call(root: &Path, approvals: &Approvals, tool: &str, args: &Value) -> Res
         }
         _ => bail!("no tool called {tool}"),
     }
+}
+
+/// Models send numbers both as numbers and as text.
+fn line_number(from: &Value) -> usize {
+    from.as_u64().or_else(|| from.as_str()?.trim().parse().ok()).unwrap_or(1).max(1) as usize
 }
 
 fn need_approval(approvals: &Approvals, tool: &str, args: &Value, changes: &[Change]) -> Result<()> {
@@ -289,15 +309,30 @@ fn search(root: &Path, dir: &Path, text: &str) -> Result<String> {
         bail!("\"text\" is empty");
     }
     let mut out = Vec::new();
+    let (start, mut left_out) = (Instant::now(), 0);
     for e in walk(dir) {
-        if !e.file_type().is_some_and(|t| t.is_file()) || e.metadata().map_or(true, |m| m.len() > MAX_SEARCHED) {
+        if !e.file_type().is_some_and(|t| t.is_file()) {
             continue;
         }
         let name = shown(root, e.path());
+        let document = documents::is_document(&name);
+        if !document && e.metadata().map_or(true, |m| m.len() > MAX_SEARCHED) {
+            continue;
+        }
         if name.to_lowercase().contains(&want) {
             out.push(format!("{name} (the file's name)"));
         }
-        let Some(body) = std::fs::read(e.path()).ok().and_then(|b| String::from_utf8(b).ok()) else { continue };
+        // Documents take time to open. After a while only the ones that were
+        // read before count.
+        let body = if !document {
+            std::fs::read(e.path()).ok().and_then(|b| String::from_utf8(b).ok())
+        } else if start.elapsed() < Duration::from_secs(15) {
+            documents::text(e.path()).ok()
+        } else {
+            left_out += usize::from(documents::known_text(e.path()).is_none());
+            documents::known_text(e.path())
+        };
+        let Some(body) = body else { continue };
         for (i, line) in body.lines().enumerate() {
             if line.to_lowercase().contains(&want) {
                 let line: String = line.trim().chars().take(200).collect();
@@ -308,6 +343,9 @@ fn search(root: &Path, dir: &Path, text: &str) -> Result<String> {
                 return Ok(out.join("\n"));
             }
         }
+    }
+    if left_out > 0 {
+        out.push(format!("({left_out} documents were not searched yet. Search again to go on)"));
     }
     Ok(if out.is_empty() { format!("\"{text}\" is not in any file.") } else { out.join("\n") })
 }
@@ -352,7 +390,7 @@ fn definitions(commands: bool) -> Value {
         tool("list_files", "List the files in the folder.", &[("path", "A folder inside it. Leave out for all.")], &[], true),
         tool(
             "read_file",
-            "Read a text file. A long file comes in parts.",
+            "Read a text file, PDF, Word, Excel or PowerPoint file. A long file comes in parts.",
             &[("path", "File to read"), ("from_line", "Line number to start at. Leave out for the start.")],
             &["path"],
             true,

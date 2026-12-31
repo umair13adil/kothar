@@ -4,9 +4,10 @@
 //! does not look at all, or lists the files and guesses. So Kothar looks first
 //! and puts a short overview in front of the conversation.
 
-use crate::tools;
+use crate::{documents, tools};
 use std::collections::BTreeMap;
 use std::path::Path;
+use std::time::Duration;
 
 /// About 3,000 tokens. Everything here is read before the first answer.
 const MAX_CHARS: usize = 12_000;
@@ -61,8 +62,8 @@ fn pick(files: &[String]) -> Option<Skill> {
         let ext = f.rsplit_once('.').map_or(String::new(), |x| x.1.to_lowercase());
         match ext.as_str() {
             "html" | "css" => web += 1,
-            "md" | "txt" | "rst" | "rtf" | "doc" | "docx" | "pdf" | "odt" | "pages" => docs += 1,
-            "csv" | "tsv" | "xls" | "xlsx" | "numbers" | "jsonl" | "parquet" => data += 1,
+            "md" | "txt" | "rst" | "rtf" | "doc" | "docx" | "pdf" | "odt" | "pages" | "ppt" | "pptx" | "key" => docs += 1,
+            "csv" | "tsv" | "xls" | "xlsx" | "xlsm" | "ods" | "numbers" | "jsonl" | "parquet" => data += 1,
             "jpg" | "jpeg" | "png" | "heic" | "gif" | "webp" | "raw" | "mov" | "mp4" | "mp3" | "wav" | "m4a" => media += 1,
             e if LANGUAGES.iter().any(|(x, _)| *x == e) => code += 1,
             _ => {}
@@ -76,6 +77,8 @@ fn pick(files: &[String]) -> Option<Skill> {
         include_str!("../../../skills/folder-website/SKILL.md")
     } else if project || code >= 5 || code * 4 >= files.len() {
         include_str!("../../../skills/folder-code/SKILL.md")
+    } else if papers(files) * 5 >= files.len() * 2 {
+        include_str!("../../../skills/folder-paperwork/SKILL.md")
     } else if data >= half {
         include_str!("../../../skills/folder-data/SKILL.md")
     } else if docs >= half {
@@ -85,6 +88,27 @@ fn pick(files: &[String]) -> Option<Skill> {
     } else {
         include_str!("../../../skills/folder-mixed/SKILL.md")
     }))
+}
+
+/// How many files are invoices and the like, by their names.
+fn papers(files: &[String]) -> usize {
+    let words = ["invoice", "receipt", "contract", "agreement", "statement", "payslip", "rechnung", "factura", "facture"];
+    let is = |f: &&String| {
+        let f = f.to_lowercase();
+        (documents::is_document(&f) || documents::is_closed(&f)) && words.iter().any(|w| f.contains(w))
+    };
+    files.iter().filter(is).count()
+}
+
+/// Reads the documents of a folder in the background, so that questions about
+/// them are answered from all of them.
+pub fn read_ahead(root: &Path) {
+    let root = root.to_owned();
+    std::thread::spawn(move || {
+        let all = tools::files(&root);
+        let paths = all.iter().filter(|f| documents::is_document(f)).take(500).map(|f| root.join(f)).collect();
+        documents::read_ahead(paths, Duration::from_secs(120));
+    });
 }
 
 /// The overview, or nothing for an empty folder. `root` as from
@@ -108,7 +132,8 @@ pub fn overview(root: &Path) -> String {
     }
 
     let read = |name: &str, max: usize| -> Option<String> {
-        let text = std::fs::read_to_string(tools::inside(root, name).ok()?).ok()?;
+        let path = tools::inside(root, name).ok()?;
+        let text = if documents::is_document(name) { documents::known_text(&path)? } else { std::fs::read_to_string(path).ok()? };
         let text = text.trim();
         (!text.is_empty()).then(|| cut(text, max))
     };
@@ -140,14 +165,32 @@ pub fn overview(root: &Path) -> String {
         // The start of each file says what it is: a title, or the columns. Not
         // more: a small model that sees all of a file answers with a new text
         // instead of changing the file.
-        let known = [".md", ".txt", ".rst", ".csv", ".tsv", ".jsonl", ".html"];
-        let some: Vec<_> = files.iter().filter(|f| known.iter().any(|e| f.to_lowercase().ends_with(e))).take(20).collect();
-        for name in &some {
-            add(name, 200);
+        let known = [".md", ".txt", ".rst", ".jsonl", ".html"];
+        let mut some: Vec<_> = files
+            .iter()
+            .filter(|f| documents::is_table(f) || documents::is_document(f) || known.iter().any(|e| f.to_lowercase().ends_with(e)))
+            .take(20)
+            .collect();
+        // The user waits for this, so only a few seconds.
+        let ahead = some.iter().filter(|f| documents::is_document(f)).map(|f| root.join(f)).collect();
+        documents::read_ahead(ahead, Duration::from_secs(4));
+        some.sort_by_key(|f| !documents::is_table(f));
+        let mut tables = String::new();
+        for name in some {
+            if let Some(why) = documents::known_problem(&root.join(name)) {
+                tables += &format!("\n--- {name} ---\n({why})\n");
+            } else if !documents::is_table(name) {
+                add(name, 200);
+            } else if tables.len() < 5_000 {
+                if let Some(check) = tools::inside(root, name).ok().and_then(|p| documents::table_check(&p)) {
+                    tables += &format!("\n--- {name}, checked by the app ---\n{}\n", cut(&check, 2_000));
+                }
+            }
         }
-        let closed = files.iter().filter(|f| [".pdf", ".docx", ".xlsx", ".pages", ".numbers"].iter().any(|e| f.to_lowercase().ends_with(e))).count();
+        out += &tables;
+        let closed = files.iter().filter(|f| documents::is_closed(f)).count();
         if closed > 0 {
-            out += &format!("\nYou cannot open {closed} of the files, because they are PDF or Office files. You know only their names. Say so if it matters.\n");
+            out += &format!("\nYou cannot open {closed} of the files, because of their format. You know only their names. Say so if it matters.\n");
         }
     }
     out += &format!("\nHow to work in a folder like this:\n{}\n", skill.advice);
@@ -192,11 +235,15 @@ pub fn related(root: &Path, question: &str) -> String {
         }
         let path = root.join(&name);
         let size = path.metadata().map_or(u64::MAX, |m| m.len());
-        if size > 400_000 || size > left {
-            continue;
-        }
-        left -= size;
-        let Ok(text) = std::fs::read_to_string(path) else { continue };
+        let text = if documents::is_document(&name) {
+            documents::known_text(&path)
+        } else if size > 400_000 || size > left {
+            None
+        } else {
+            left -= size;
+            std::fs::read_to_string(path).ok()
+        };
+        let Some(text) = text else { continue };
         files.push((name, text.to_lowercase(), text));
     }
     // A word that is in few files says more than one that is everywhere.
@@ -451,11 +498,12 @@ mod tests {
         assert_eq!(name(&["a.md", "b.txt", "c.pdf"]), Some("folder-documents"));
         assert_eq!(name(&["a.csv", "b.xlsx", "notes.txt"]), Some("folder-data"));
         assert_eq!(name(&["a.jpg", "b.heic"]), Some("folder-photos"));
+        assert_eq!(name(&["invoice-1.pdf", "Contract.docx", "scan.pdf"]), Some("folder-paperwork"));
         assert_eq!(name(&["a.zip", "b.dmg", "c.pdf"]), Some("folder-mixed"));
         assert_eq!(name(&[]), None);
         assert_eq!(pick(&["a.jpg".into()]).unwrap().questions.len(), 3);
-        let (_t, o) = project(&[("sales.csv", "day,amount\nMon,3\n"), ("b.xlsx", "x")]);
-        assert!(o.contains("day,amount") && o.contains("cannot open 1") && o.contains("one row stands for"));
+        let (_t, o) = project(&[("sales.csv", "day,amount\nMon,3\n"), ("b.numbers", "x"), ("bad.pdf", "x")]);
+        assert!(o.contains("amount: numbers from 3 to 3") && o.contains("cannot open 1") && o.contains("bad.pdf could not be read") && o.contains("one row stands for"));
     }
 
     #[test]

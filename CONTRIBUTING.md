@@ -45,6 +45,7 @@ Run these on your own computer before you open a pull request. The automatic bui
 | `crates/core/src/computer.rs`, `library.rs` | The chip and memory, and the models already here. |
 | `crates/core/src/download.rs` | Downloads a model, goes on after a stop, and checks it. |
 | `crates/core/src/apple.rs`, `apple/` | Apple Intelligence, for chat only. |
+| `crates/core/src/documents.rs` | Text out of PDF, Word, Excel and PowerPoint files, and the check of tables. |
 | `crates/core/src/project.rs`, `skills/` | What a model is told about a folder: an overview, the code that fits a question, and a skill for each kind of folder. |
 | `crates/core/src/agent.rs` | Talks to goose over the Agent Client Protocol. |
 | `crates/core/src/tools.rs` | The file tools the agent uses, limited to one folder. |

@@ -354,7 +354,7 @@ async function openThread(folder, keep = false) {
   if (!keep) chat.replaceChildren();
   $("title").textContent = $("to-chat").textContent = folder ? leaf(folder) : "Chat";
   $("where").textContent = folder ? `${folder} · On this computer only` : "On this computer only";
-  $("text").placeholder = folder ? "Ask about the project, or say what to change" : "Ask anything";
+  $("text").placeholder = folder ? "Ask about the folder, or say what to change" : "Ask anything";
   show("thread");
   busy(true, `Getting ${nameOf(model)} ready`);
   $("stop").hidden = true;
