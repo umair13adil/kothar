@@ -38,7 +38,7 @@ Meanwhile, the machine on your desk can now run a capable model by itself. What 
 
 BYOA stands for **bring your own agent**. You may have met the idea in company software, where it means connecting an agent to somebody's cloud.
 
-We mean something more personal. The agent works at *your* desk, on *your* files, by *your* rules. Use the one that comes with Kothar, or plug in one you already trust. Swap it whenever you like. Your threads, skills and memory stay with you, because they never belonged to the agent.
+We mean something more personal. The agent works at *your* desk, on *your* files, by *your* rules. Use the one that comes with Kothar, or plug in one you already trust. Swap it whenever you like. (Today Kothar comes with one agent, goose. Plugging in another is [still to come](#where-we-are).) Your threads, skills and memory stay with you, because they never belonged to the agent.
 
 ## What Kothar can do
 
@@ -94,14 +94,14 @@ We mean something more personal. The agent works at *your* desk, on *your* files
 | --- | --- | --- |
 | Apple Intelligence | Built into supported Macs | Quick chats and small jobs |
 | Spark-X2.6 4B | 3.5 GB | Agent work on smaller computers |
-| Gemma 4 E4B | 5.2 GB | Chat and images |
+| Gemma 4 E4B | 5.2 GB | Chat |
 | DeepSeek-R1-Distill-Qwen-7B | 4.7 GB | Reasoning, in chat only |
 | Qwen3.5-9B | 5.7 GB | Agent work with 16 GB of memory |
-| Gemma 4 12B | 7.0 GB | Agent work and images with 16 GB of memory |
+| Gemma 4 12B | 7.0 GB | Agent work with 16 GB of memory |
 | Qwen3-8B | 5.0 GB | A familiar all-rounder |
 | Qwen3.8-27B | 16.6 GB | Bigger jobs with 32 GB of memory or more |
 
-You can download these inside Kothar. So far, Gemma 4 12B and Qwen3.5-9B have gone through our tests for agent work.
+You can download these inside Kothar. So far, Gemma 4 12B and Qwen3.5-9B have gone through our tests for agent work. Kothar does not read pictures yet.
 
 ## Honest about "local"
 
@@ -116,7 +116,7 @@ With a local model, your chats and files stay on your computer. If you bring an 
 - [x] Files: reads PDF, Word, Excel, zips and logs, and makes PDF, Word and Excel
 - [x] Python projects: finds your Python and the project's venv, and installs packages after you allow each one
 - [x] Protection against orders to the AI that hide in files
-- [ ] Memory, search by meaning, and scanned papers
+- [ ] Memory, search by meaning, pictures and scanned papers
 - [ ] A signed download with automatic updates
 - [ ] Version 1.0: bring your own agent, full guides
 
@@ -131,6 +131,7 @@ A craftsman does not forge his own hammer every morning. Kothar builds on open w
 - [Agent Client Protocol](https://agentclientprotocol.com) lets you bring a different one.
 - [Agent Skills](https://agentskills.io) is the open format for skills.
 - [Tauri](https://tauri.app) keeps the app small.
+- [agent-readable-logs](https://github.com/RafaelVidaurre/furanku-skills) by Rafael Vidaurre is where our logs skill comes from.
 
 ## Pull up a stool
 
