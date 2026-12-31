@@ -22,7 +22,7 @@ pub enum Decision {
 
 pub fn decide(root: &Path, tool: &str, args: &Value) -> Decision {
     match tool {
-        "list_files" | "read_file" => {
+        "list_files" | "read_file" | "search_files" => {
             match tools::inside(root, args["path"].as_str().unwrap_or(".")) {
                 Ok(_) => Decision::Allow,
                 Err(_) => Decision::Refuse,

@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
 """Downloads the pinned llama.cpp and goose builds into src-tauri/engines.
 
+On a Mac it also builds the small Apple Intelligence program from apple/.
+
 Every file is checked against the SHA-256 below before it is unpacked. To
 update a version, change it here together with its hashes.
 """
-import hashlib, io, platform, shutil, sys, tarfile, urllib.request, zipfile
+import hashlib, io, platform, shutil, subprocess, sys, tarfile, urllib.request, zipfile
 from pathlib import Path
 
 LLAMA, GOOSE = "b13837", "v1.64.0"
@@ -75,11 +77,21 @@ def unpack(engine: str, url: str, data: bytes, out: Path) -> None:
         (out / real).unlink(missing_ok=True)
 
 
+def build_apple(source: Path, out: Path) -> None:
+    """Needs Xcode or its command line tools, with the macOS 26 SDK or later."""
+    out.mkdir(parents=True, exist_ok=True)
+    subprocess.run(["swiftc", "-O", "-parse-as-library", "-target", "arm64-apple-macos26.0",
+                    "-o", str(out / "kothar-apple"), str(source)], check=True)
+    print("  apple: built")
+
+
 def main() -> None:
     key = f"{platform.system()}-{platform.machine()}"
     if key not in FILES:
         sys.exit(f"no engines for {key}. Kothar supports: {', '.join(FILES)}")
     root = Path(__file__).resolve().parent.parent / "src-tauri" / "engines"
+    if platform.system() == "Darwin":
+        build_apple(root.parent.parent / "apple" / "kothar-apple.swift", root / "apple")
     for engine, url, want in FILES[key]:
         print("getting", url)
         with urllib.request.urlopen(url) as r:

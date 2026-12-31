@@ -11,8 +11,13 @@ use serde_json::{json, Value};
 use std::io::{BufRead, Write};
 use std::path::{Component, Path, PathBuf};
 
-const MAX_READ: usize = 60_000;
-const MAX_LISTED: usize = 400;
+/// One read must leave most of a small model's memory free.
+const MAX_READ: usize = 16_000;
+const MAX_LINES: usize = 400;
+const MAX_LISTED: usize = 300;
+const MAX_FOUND: usize = 60;
+/// Larger files are data, not something to search for code.
+const MAX_SEARCHED: u64 = 2_000_000;
 const COMMAND_SECS: u32 = 120;
 
 /// A file change, worked out but not made.
@@ -146,22 +151,20 @@ pub fn call(root: &Path, approvals: &Approvals, tool: &str, args: &Value) -> Res
     match tool {
         "list_files" => {
             let dir = inside(root, args["path"].as_str().unwrap_or("."))?;
-            let mut out = Vec::new();
-            list(root, &dir, 0, &mut out)?;
+            let out = list(root, &dir);
             Ok(if out.is_empty() { "The folder is empty.".into() } else { out.join("\n") })
+        }
+        "search_files" => {
+            let dir = inside(root, args["path"].as_str().unwrap_or("."))?;
+            search(root, &dir, text_arg(args, "text")?)
         }
         "read_file" => {
             let given = text_arg(args, "path")?;
-            let Some(mut text) = read_text(&inside(root, given)?)? else { bail!("{given} does not exist") };
-            if text.len() > MAX_READ {
-                let mut end = MAX_READ;
-                while !text.is_char_boundary(end) {
-                    end -= 1;
-                }
-                text.truncate(end);
-                text.push_str("\n(the rest of the file is not shown)");
-            }
-            Ok(text)
+            let Some(text) = read_text(&inside(root, given)?)? else { bail!("{given} does not exist") };
+            // Models send numbers both as numbers and as text.
+            let from = &args["from_line"];
+            let from = from.as_u64().or_else(|| from.as_str()?.trim().parse().ok()).unwrap_or(1).max(1);
+            Ok(part(&text, from as usize))
         }
         "write_file" | "edit_file" => {
             let changes = plan(root, tool, args)?;
@@ -213,33 +216,111 @@ fn need_approval(approvals: &Approvals, tool: &str, args: &Value, changes: &[Cha
     Ok(())
 }
 
-fn list(root: &Path, dir: &Path, depth: usize, out: &mut Vec<String>) -> Result<()> {
-    let mut entries: Vec<_> = std::fs::read_dir(dir)?.flatten().collect();
-    entries.sort_by_key(|e| e.file_name());
-    for e in entries {
-        if out.len() >= MAX_LISTED {
-            if out.last().is_some_and(|l| !l.starts_with('(')) {
-                out.push("(more files are not shown)".into());
-            }
-            return Ok(());
-        }
-        let name = e.file_name().to_string_lossy().into_owned();
-        if matches!(name.as_str(), ".git" | "node_modules" | "target" | ".DS_Store") {
+/// The files worth showing: not what .gitignore names, nor what tools make.
+/// Links are not followed.
+fn walk(dir: &Path) -> impl Iterator<Item = ignore::DirEntry> {
+    ignore::WalkBuilder::new(dir)
+        .hidden(false)
+        .require_git(false)
+        .git_global(false)
+        .parents(false)
+        .sort_by_file_name(|a, b| a.cmp(b))
+        .filter_entry(|e| {
+            !matches!(
+                e.file_name().to_str(),
+                Some(".git" | "node_modules" | "target" | ".venv" | "__pycache__" | ".DS_Store")
+            )
+        })
+        .build()
+        .flatten()
+        .skip(1) // The folder itself.
+}
+
+fn shown(root: &Path, path: &Path) -> String {
+    path.strip_prefix(root).unwrap_or(path).to_string_lossy().replace('\\', "/")
+}
+
+/// All files, or for a large project only the upper levels, with the number
+/// of files in each folder that is not opened.
+fn list(root: &Path, dir: &Path) -> Vec<String> {
+    let all: Vec<_> = walk(dir)
+        .take(50_000)
+        .map(|e| (e.depth(), e.file_type().is_some_and(|t| t.is_dir()), e.into_path()))
+        .collect();
+    let deepest = all.iter().map(|e| e.0).max().unwrap_or(0);
+    let depth = (1..=deepest).rev().find(|d| all.iter().filter(|e| e.0 <= *d).count() <= MAX_LISTED).unwrap_or(1);
+    let mut out = Vec::new();
+    for (i, (level, is_dir, path)) in all.iter().enumerate() {
+        if *level > depth {
             continue;
         }
-        let path = e.path();
-        let shown = path.strip_prefix(root).unwrap_or(&path).to_string_lossy().replace('\\', "/");
-        // `file_type` does not follow links, so a linked folder is not entered.
-        if e.file_type()?.is_dir() {
-            out.push(format!("{shown}/"));
-            if depth < 4 {
-                list(root, &path, depth + 1, out)?;
-            }
+        if out.len() >= MAX_LISTED {
+            out.push("(more files are not shown)".into());
+            break;
+        }
+        let name = shown(root, path);
+        if !is_dir {
+            out.push(name);
+        } else if *level < depth || deepest == depth {
+            out.push(format!("{name}/"));
         } else {
-            out.push(shown);
+            let files = all[i + 1..].iter().take_while(|e| e.0 > *level).filter(|e| !e.1).count();
+            out.push(format!("{name}/ ({files} files)"));
         }
     }
-    Ok(())
+    out
+}
+
+fn search(root: &Path, dir: &Path, text: &str) -> Result<String> {
+    let want = text.trim().to_lowercase();
+    if want.is_empty() {
+        bail!("\"text\" is empty");
+    }
+    let mut out = Vec::new();
+    for e in walk(dir) {
+        if !e.file_type().is_some_and(|t| t.is_file()) || e.metadata().map_or(true, |m| m.len() > MAX_SEARCHED) {
+            continue;
+        }
+        let name = shown(root, e.path());
+        if name.to_lowercase().contains(&want) {
+            out.push(format!("{name} (the file's name)"));
+        }
+        let Some(body) = std::fs::read(e.path()).ok().and_then(|b| String::from_utf8(b).ok()) else { continue };
+        for (i, line) in body.lines().enumerate() {
+            if line.to_lowercase().contains(&want) {
+                let line: String = line.trim().chars().take(200).collect();
+                out.push(format!("{name}:{}: {line}", i + 1));
+            }
+            if out.len() >= MAX_FOUND {
+                out.push("(there is more. Search for something more exact)".into());
+                return Ok(out.join("\n"));
+            }
+        }
+    }
+    Ok(if out.is_empty() { format!("\"{text}\" is not in any file.") } else { out.join("\n") })
+}
+
+/// The lines from number `from` on, as they are, up to the limits.
+fn part(text: &str, from: usize) -> String {
+    let mut out = String::new();
+    let total = text.lines().count();
+    for (i, line) in text.split_inclusive('\n').enumerate().skip(from - 1) {
+        let too_long = out.len() + line.len() > MAX_READ;
+        if (too_long || i + 1 - from >= MAX_LINES) && !out.is_empty() {
+            out += &format!("\n(this is up to line {i} of {total}. Read more with from_line {})", i + 1);
+            return out;
+        }
+        if too_long {
+            out.extend(line.chars().take(MAX_READ / 4));
+            out += "\n(the rest of this very long line is not shown)\n";
+        } else {
+            out += line;
+        }
+    }
+    if out.is_empty() && from > 1 {
+        return format!("(the file has only {total} lines)");
+    }
+    out
 }
 
 fn definitions(commands: bool) -> Value {
@@ -257,7 +338,20 @@ fn definitions(commands: bool) -> Value {
     };
     let mut list = vec![
         tool("list_files", "List the files in the folder.", &[("path", "A folder inside it. Leave out for all.")], &[], true),
-        tool("read_file", "Read a text file.", &[("path", "File to read")], &["path"], true),
+        tool(
+            "read_file",
+            "Read a text file. A long file comes in parts.",
+            &[("path", "File to read"), ("from_line", "Line number to start at. Leave out for the start.")],
+            &["path"],
+            true,
+        ),
+        tool(
+            "search_files",
+            "Find text in all files of the folder. Gives file names, line numbers and lines.",
+            &[("text", "Text to find, such as a function name"), ("path", "A folder inside it. Leave out for all.")],
+            &["text"],
+            true,
+        ),
         tool(
             "edit_file",
             "Change part of a file: replace one piece of text that appears exactly once.",
@@ -430,6 +524,42 @@ mod tests {
         std::fs::write(root.join("a.txt"), "a\r\nb\r\nc\r\n").unwrap();
         approved(&root, "edit_file", json!({"path":"a.txt","find":"a\nb","replace":"x\ny"})).unwrap();
         assert_eq!(std::fs::read_to_string(root.join("a.txt")).unwrap(), "x\r\ny\r\nc\r\n");
+    }
+
+    #[test]
+    fn finds_its_way_in_a_project() {
+        let (_t, root) = folder();
+        for (path, text) in [
+            ("src/main.rs", "fn main() {\n    greet();\n}\n"),
+            ("src/lib/greet.rs", "pub fn Greet() {}\n"),
+            (".gitignore", "secret.env\ndist/\n"),
+            ("secret.env", "greet=1"),
+            ("dist/out.js", "greet()"),
+            ("node_modules/x/index.js", "greet()"),
+        ] {
+            let p = root.join(path);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, text).unwrap();
+        }
+        let found = search(&root, &root, "greet").unwrap();
+        assert_eq!(found, "src/lib/greet.rs (the file's name)\nsrc/lib/greet.rs:1: pub fn Greet() {}\nsrc/main.rs:2: greet();");
+        assert_eq!(list(&root, &root), [".gitignore", "src/", "src/lib/", "src/lib/greet.rs", "src/main.rs"]);
+        for i in 0..MAX_LISTED {
+            std::fs::write(root.join(format!("src/lib/{i}.rs")), "").unwrap();
+        }
+        assert_eq!(list(&root, &root), [".gitignore", "src/", "src/lib/ (301 files)", "src/main.rs"]);
+    }
+
+    #[test]
+    fn long_files_come_in_parts() {
+        let text: String = (1..=1000).map(|i| format!("line {i}\n")).collect();
+        let first = part(&text, 1);
+        assert!(first.starts_with("line 1\n") && first.contains("line 400\n") && !first.contains("line 401\n"));
+        assert!(first.ends_with("Read more with from_line 401)"), "{first}");
+        assert!(part(&text, 401).starts_with("line 401\n"));
+        assert_eq!(part("a\r\nb", 1), "a\r\nb");
+        assert!(part(&"x".repeat(100_000), 1).len() < MAX_READ);
+        assert!(part("a\n", 9).contains("only 1 lines"));
     }
 
     #[test]

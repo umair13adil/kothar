@@ -7,22 +7,67 @@
 <link rel="stylesheet" href="style.css">
 </head>
 <body>
-<header>
-  <span class="logo">kothar</span>
-  <button id="pick-models" class="soft">Choose model folder</button>
-  <select id="model" aria-label="Model" hidden></select>
-  <button id="pick-folder" class="soft" hidden>Choose work folder</button>
+<header id="bar" hidden>
+  <button id="to-home" class="logo" aria-label="Kothar, start page"><span class="mark"></span>kothar</button>
+  <button id="to-chat" class="soft" hidden></button>
+  <button id="new" class="plain" hidden>New thread</button>
+  <span class="gap"></span>
+  <button id="download" class="soft" hidden></button>
+  <button id="to-models" class="soft">Models</button>
 </header>
-<main>
-  <h1 id="title">Pick a model to start</h1>
-  <p id="where">Choose the folder that holds your model files (.gguf).</p>
-  <div id="chat" role="log" aria-live="polite"></div>
+
+<section id="welcome" hidden>
+  <div class="art"><img src="mosaic.svg" alt=""></div>
+  <main>
+    <h1>Your files, your models, your computer.</h1>
+    <div id="choose">
+      <p id="about" class="muted"></p>
+      <div id="options" role="radiogroup" aria-label="Model to start with"></div>
+      <button id="start" class="coral big"></button>
+      <button id="see-all" class="plain">See all models</button>
+    </div>
+    <div id="getting" hidden>
+      <p id="getting-what" class="muted"></p>
+      <div class="meter"></div>
+      <p class="amount muted"></p>
+      <button id="meanwhile" class="big">Use Apple Intelligence while you wait</button>
+      <button id="give-up" class="plain">Stop the download</button>
+    </div>
+    <div id="welcome-problem" role="alert"></div>
+  </main>
+</section>
+
+<main id="home" class="page" hidden>
+  <h1>What are we making?</h1>
+  <p id="home-model" class="muted" role="status"></p>
+  <div class="picks">
+    <button id="open-project" class="pick first"><b>Open a project folder</b><span>Ask about the code, or have files changed. Kothar shows you each change and asks first.</span></button>
+    <button id="just-chat" class="pick"><b>Just chat</b><span>Ask anything. No files are opened.</span></button>
+  </div>
+  <section id="recent" hidden><h2>Recent projects</h2><div id="folders"></div></section>
+  <p class="muted">Kothar can't open anything outside the folder you pick.</p>
+  <div id="home-problem" role="alert"></div>
 </main>
-<form id="composer">
-  <input id="text" aria-label="Message" placeholder="Ask Kothar to change something in the folder" autocomplete="off" disabled>
-  <button id="stop" type="button" class="soft" hidden>Stop</button>
-  <button id="send" disabled>Send</button>
+
+<main id="thread" class="page" hidden>
+  <h1 id="title"></h1>
+  <p id="where" class="muted"></p>
+  <div id="chat" role="log" aria-live="polite"></div>
+  <p id="working" class="muted" role="status" hidden></p>
+</main>
+<form id="composer" hidden>
+  <textarea id="text" rows="1" aria-label="Message"></textarea>
+  <select id="model" aria-label="Model"></select>
+  <button id="stop" type="button" class="tint" hidden>Stop</button>
+  <button id="send" class="coral">Send</button>
 </form>
+
+<main id="models" class="page wide" hidden>
+  <div class="top"><div><h1>Models</h1><p class="muted">Switch whenever you like, even in the middle of a thread.</p></div><button id="add-file" class="soft">Add a model file</button></div>
+  <div id="models-problem" role="alert"></div>
+  <div id="cards"></div>
+  <section id="list" class="card" aria-label="All models"></section>
+</main>
 <script src="main.js"></script>
 </body>
 </html>
