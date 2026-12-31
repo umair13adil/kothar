@@ -102,6 +102,10 @@ fn environment(tmp: &str) -> Vec<(String, String)> {
     for name in ["TMPDIR", "TEMP", "TMP", "HOME"] {
         env.push((name.into(), tmp.into()));
     }
+    if cfg!(windows) {
+        // Windows refuses to start a contained program without this one.
+        env.push(("LOCALAPPDATA".into(), tmp.into()));
+    }
     env
 }
 
