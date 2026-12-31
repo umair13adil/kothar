@@ -16,5 +16,6 @@ pub mod project;
 pub mod process;
 pub mod sandbox;
 pub mod source;
+pub mod steps;
 pub mod tools;
 pub mod undo;

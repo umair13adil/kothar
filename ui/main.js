@@ -41,8 +41,9 @@ const nameOf = (id) => (id === APPLE ? "Apple Intelligence" : (local(id) ?? offe
 /* Pages */
 
 function show(page) {
-  for (const id of ["welcome", "home", "thread", "threads", "models"]) $(id).hidden = id !== page;
-  $("composer").hidden = page !== "thread";
+  for (const id of ["welcome", "home", "threads", "models"]) $(id).hidden = id !== page;
+  $("desk").hidden = page !== "thread";
+  $("to-map").hidden = page !== "thread";
   $("bar").hidden = page === "welcome";
   $("to-chat").hidden = $("new").hidden = !thread;
   for (const [id, p] of [["to-chat", "thread"], ["to-threads", "threads"], ["to-models", "models"]]) {
@@ -194,6 +195,8 @@ async function openSaved(id) {
 
 function drawSaved(t) {
   for (const turn of t.turns) {
+    for (const s of turn.steps) mapStep(s);
+    mapDone();
     if (turn.user !== null) add(el("div", "bubble user", turn.user));
     bubble = null;
     for (const p of turn.parts) {
@@ -209,6 +212,7 @@ function drawSaved(t) {
 function closeThread() {
   turn++;
   thread = opened = null;
+  mapClear();
   chat.replaceChildren();
   $("to-chat").hidden = $("new").hidden = true;
 }
@@ -483,7 +487,9 @@ async function openThread(folder, keep = false, saved = null) {
   for (const n of chat.querySelectorAll(".ask, .undo")) n.remove();
   thread = { folder, tools: false };
   bubble = null;
+  mapNewModel();
   if (!keep) {
+    mapClear();
     chat.replaceChildren();
     opened = null;
   }
@@ -583,7 +589,7 @@ function busy(on, what = "Thinking") {
   $("working").hidden = !on;
   $("working").textContent = `${what}…`;
   if (on) down();
-  else if (!$("thread").hidden) $("text").focus();
+  else if (!$("desk").hidden) $("text").focus();
 }
 
 /** Shows the changed lines, with everything that stays the same left out. */
@@ -704,9 +710,174 @@ const did = {
   read_file: (a) => `Read ${short(a?.path)}`,
   search_files: (a) => `Searched for "${a?.text ?? a?.query ?? ""}"`,
 };
+/* The map of the steps */
+
+let trees = []; // One for each message: { box, list, steps: Map(id, step and its nodes), next }.
+let memory = null; // { used, size }
+
+const signs = { working: "", waiting: "?", done: "✓", failed: "×", stopped: "–" };
+const seconds = (ms) => (ms < 950 ? "under 1 s" : `${Math.round(ms / 1000)} s`);
+
+function mapClear() {
+  trees = [];
+  $("trees").replaceChildren();
+  $("map-help").hidden = false;
+  mapNewModel();
+}
+
+/** Another model has not seen what the last one had in its memory. */
+function mapNewModel() {
+  memory = null;
+  $("memory").hidden = true;
+  forgotten(trees);
+}
+function forgotten(some) {
+  for (const t of some) for (const s of t.steps.values()) s.gone = true, drawStep(s);
+}
+
+function mapStep(step) {
+  if (step.kind === "message") {
+    const box = el("section", "tree");
+    const tree = { box, list: el("ul"), steps: new Map(), next: [] };
+    box.append(tree.list);
+    for (const t of trees) t.box.classList.add("closed");
+    trees.push(tree);
+    $("trees").append(box);
+    $("map-help").hidden = true;
+  }
+  const tree = trees.at(-1);
+  if (!tree) return;
+  let s = tree.steps.get(step.id);
+  if (!s) {
+    s = { tree, item: el("li"), dot: el("span", "dot"), branch: el("ul"), began: performance.now(), took: null };
+    s.dot.setAttribute("aria-hidden", "true");
+    s.box = button("", "step-box", () => openStep(s));
+    s.item.append(s.dot, s.box, s.branch);
+    const parent = tree.steps.get(step.parent);
+    const list = parent?.branch ?? tree.list;
+    list.insertBefore(s.item, [...list.children].find((n) => n.classList.contains("next")) ?? null);
+    tree.steps.set(step.id, s);
+  }
+  const was = s.step?.state;
+  s.step = step;
+  if (["working", "waiting"].includes(was) && was !== step.state) s.took = performance.now() - s.began;
+  drawStep(s);
+  mapDown(s.item);
+}
+
+/** The words under the title of a step. */
+function stepNote({ step, began, took, gone }) {
+  const now = seconds(performance.now() - began);
+  if (step.state === "working") return step.kind === "tool" ? `Running, ${now}` : `Working now, ${now}`;
+  if (step.state === "waiting") return step.kind === "tool" ? "Not done yet" : `Waiting for you, ${now}`;
+  const parts = [];
+  if (step.state === "failed" && step.kind === "tool") parts.push("Did not work");
+  if (step.state === "stopped") parts.push("Stopped");
+  if (took !== null) parts.push(seconds(took));
+  if (step.tokens) parts.push(gone ? "no longer in memory" : `in memory, about ${step.tokens.toLocaleString()} tokens`);
+  return parts.join(", ");
+}
+
+function drawStep(s) {
+  const { step } = s;
+  s.item.className = `${step.kind} ${step.state}`;
+  s.dot.textContent = signs[step.state];
+  const title = el("span", step.tokens && !s.gone ? "in-memory" : "", step.title);
+  const note = stepNote(s);
+  s.box.replaceChildren(title, ...(note ? [el("small", "", note)] : []));
+  if (s.text) s.text.textContent = step.detail;
+  if (step.kind !== "message") s.box.setAttribute("aria-expanded", !!s.text);
+  else s.box.setAttribute("aria-expanded", !s.tree.box.classList.contains("closed"));
+}
+
+/** Shows what is in a step. The message opens and closes its whole tree. */
+function openStep(s) {
+  if (s.step.kind === "message") {
+    s.tree.box.classList.toggle("closed");
+  } else if (s.text) {
+    s.text.remove();
+    s.text = null;
+  } else {
+    s.text = el("pre");
+    s.text.tabIndex = 0;
+    s.box.after(s.text);
+    if (!s.step.detail) s.step.detail = "There is nothing more to show for this step.";
+  }
+  drawStep(s);
+}
+
+/** What must still come, as dashed steps at the end. */
+function mapNext(titles) {
+  const tree = trees.at(-1);
+  if (!tree) return;
+  for (const n of tree.next) n.remove();
+  tree.next = titles.map((t) => {
+    const n = el("li", "next");
+    const dot = el("span", "dot");
+    dot.setAttribute("aria-hidden", "true");
+    const box = el("div", "step-box", t);
+    box.append(el("small", "", "Still to come"));
+    n.append(dot, box);
+    tree.list.append(n);
+    return n;
+  });
+  if (tree.next.length) mapDown(tree.next.at(-1));
+}
+
+/** The tree of a saved thread. Its times are not known, and its model is gone. */
+function mapDone() {
+  const tree = trees.at(-1);
+  if (!tree) return;
+  for (const s of tree.steps.values()) {
+    if (["working", "waiting"].includes(s.step.state)) s.step.state = "stopped";
+    s.took = null;
+  }
+  forgotten([tree]);
+}
+
+function mapMemory({ used, size }) {
+  // It gets smaller only when old parts were cut to make room.
+  if (memory && used && used < memory.used * 0.75) forgotten(trees.slice(0, -1));
+  memory = { used, size };
+  const full = Math.min(100, Math.round((used / size) * 100));
+  $("memory").hidden = !used;
+  $("memory-text").textContent = `Model's memory: ${used.toLocaleString()} of ${size.toLocaleString()} tokens, ${full}% full`;
+  $("memory").querySelector("i").style.width = `${Math.max(full, 1)}%`;
+}
+
+/** Follows the newest step, unless the user looks at something else. */
+function mapDown(node) {
+  if ($("map").hidden || $("map").matches(":hover") || $("map").contains(document.activeElement)) return;
+  node.scrollIntoView({ block: "nearest" });
+}
+
+// The clock on the steps that run.
+setInterval(() => {
+  for (const s of trees.at(-1)?.steps.values() ?? []) {
+    if (!["working", "waiting"].includes(s.step.state)) continue;
+    const small = s.box.querySelector("small");
+    if (small) small.textContent = stepNote(s);
+  }
+}, 1000);
+
+function showMap(on) {
+  $("map").hidden = !on;
+  $("to-map").setAttribute("aria-pressed", on);
+  localStorage.setItem("map", on ? "open" : "closed");
+}
+$("to-map").onclick = () => showMap($("map").hidden);
+$("map-close").onclick = () => { showMap(false); $("to-map").focus(); };
+showMap((localStorage.getItem("map") ?? (window.innerWidth > 980 ? "open" : "closed")) === "open");
+
 /** One thing that happened, from the model now or from a saved thread. */
 function hear(e) {
-  if (e.type === "text") {
+  if (e.type === "step") {
+    mapStep(e.step);
+  } else if (e.type === "plan") {
+    mapNext(e.next);
+  } else if (e.type === "memory") {
+    mapMemory(e);
+  } else if (e.type === "text") {
     if (bubble || e.text.trim()) write((said) => said + e.text);
   } else if (e.type === "replace") {
     write(() => e.text);

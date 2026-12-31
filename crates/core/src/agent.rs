@@ -6,6 +6,7 @@ use crate::approvals::Approvals;
 use crate::policy::{decide, Decision, Proposal};
 use crate::process::hide_console;
 use crate::source::Endpoint;
+use crate::steps::{Step, Steps};
 use crate::undo::Undo;
 use anyhow::{bail, Context, Result};
 use serde_json::{json, Value};
@@ -59,6 +60,12 @@ pub enum Event {
     Tool { name: String, args: Value },
     /// Needs an answer through [`Agent::answer`].
     Ask { id: u64, proposal: Proposal },
+    /// A step for the map: new, or with something changed.
+    Step { step: Step },
+    /// What must still come, for the map.
+    Plan { next: Vec<&'static str> },
+    /// How full the model's memory is, in tokens.
+    Memory { used: u64, size: u64 },
 }
 
 struct Waiting {
@@ -66,6 +73,7 @@ struct Waiting {
     tool: String,
     args: Value,
     proposal: Proposal,
+    step: u64,
 }
 
 /// What happened since the last message.
@@ -100,7 +108,8 @@ struct Shared {
     /// Tool call id to tool name. The question itself has only a title.
     names: Mutex<HashMap<String, String>>,
     undo: Arc<Mutex<Undo>>,
-    on_event: Box<dyn Fn(Event) + Send + Sync>,
+    on_event: Arc<dyn Fn(Event) + Send + Sync>,
+    steps: Steps,
 }
 
 pub struct Agent {
@@ -189,6 +198,9 @@ impl Agent {
         let prompt = if cfg.tools { project_prompt(&root) } else { CHAT_PROMPT.into() };
         forget(&cfg.home);
         write_goose_settings(&cfg.home, &prompt)?;
+        let on_event: Arc<dyn Fn(Event) + Send + Sync> = Arc::new(on_event);
+        let known = if cfg.tools { "Overview of the folder, and how to work" } else { "How to answer" };
+        let steps = Steps::new(on_event.clone(), Some((known.into(), prompt)));
         let approvals = Approvals::fresh(cfg.home.join("approvals"))?;
         let log = std::fs::File::create(cfg.home.join("agent.log"))?;
 
@@ -242,7 +254,8 @@ impl Agent {
             names: Default::default(),
             undo: cfg.undo.clone(),
             turn: Default::default(),
-            on_event: Box::new(on_event),
+            on_event,
+            steps,
         });
         let reader = Arc::clone(&shared);
         std::thread::spawn(move || {
@@ -277,6 +290,7 @@ impl Agent {
     fn turn(&self, text: &str) -> Result<()> {
         *self.shared.turn.lock().unwrap() = Turn::default();
         let prompt = json!([{ "type": "text", "text": text }]);
+        self.shared.steps.model();
         let end = self.request("session/prompt", json!({ "sessionId": self.session, "prompt": prompt }), None)?;
         if end["stopReason"] == "cancelled" {
             self.shared.turn.lock().unwrap().acted = true;
@@ -286,9 +300,20 @@ impl Agent {
 
     fn work(&self, earlier: &str, asked: &str) -> Result<()> {
         let mut text = format!("{earlier}{asked}");
-        if self.tools {
+        let steps = &self.shared.steps;
+        let mut given: Vec<_> = (!earlier.is_empty()).then(|| ("Earlier in this thread".into(), earlier.into())).into_iter().collect();
+        if !self.tools {
+            steps.message(asked, None, &given);
+        } else {
             let places = crate::project::related(&self.shared.root, asked);
             let change = crate::project::asks_for_a_change(asked);
+            given.extend(crate::project::parts(&places));
+            if asked == crate::project::INTRODUCE {
+                steps.message("Kothar gets to know the folder", None, &given);
+            } else {
+                let what = if change { "You want a change" } else { "You ask a question" };
+                steps.message(asked, Some((what, crate::project::understood(asked), change)), &given);
+            }
             if change {
                 // Small models that can already see the text like to answer
                 // with a new text, and say that it is done.
@@ -307,14 +332,27 @@ impl Agent {
         self.turn(&text)?;
         // Small models at times say that they changed a file and did not.
         let said = self.shared.turn.lock().unwrap().claims_a_change();
-        if self.tools && said && crate::project::asks_for_a_change(asked) {
+        if !self.tools || !crate::project::asks_for_a_change(asked) {
+            steps.model_ended();
+        } else if !said {
+            let files = self.shared.undo.lock().unwrap().len();
+            let title = match files {
+                0 => "Checked: no file was changed".into(),
+                1 => "Checked: 1 file was changed".into(),
+                n => format!("Checked: {n} files were changed"),
+            };
+            steps.checked(&title, true, "Counts the changes you allowed. What a command did is not counted.");
+        } else {
+            steps.checked("No file changed, so Kothar asks again", false, "The model wrote as if it had made a change, but no change was put to you.");
             let note = "No file has changed yet, so Kothar asks the model to do it.";
             (self.shared.on_event)(Event::Note { text: note.into() });
             self.turn(
                 "(From the app: no file was changed, because your last answer did not call a tool that worked. Call edit_file \
                  now. Put the exact text that is in the file now in \"find\", and the new text in \"replace\".)",
             )?;
-            if self.shared.turn.lock().unwrap().claims_a_change() {
+            let none = self.shared.turn.lock().unwrap().claims_a_change();
+            steps.checked(if none { "Still no file has changed" } else { "Checked again" }, true, "");
+            if none {
                 let note = "Still no file has changed. Try saying which file to change, or use a larger model.";
                 (self.shared.on_event)(Event::Note { text: note.into() });
             }
@@ -339,6 +377,7 @@ impl Chat for Agent {
     fn prompt(&self, earlier: &str, asked: &str) -> Result<()> {
         self.shared.undo.lock().unwrap().clear();
         let result = self.work(earlier, asked);
+        self.shared.steps.end();
         self.shared.undo.lock().unwrap().turn_ended()?;
         result
     }
@@ -375,6 +414,7 @@ impl Chat for Agent {
                 return Err(e);
             }
         }
+        self.shared.steps.decided(w.step, allow);
         self.shared.permission(&w.rpc_id, allow)?;
         if !allow {
             // Otherwise small models try the same change again in other ways.
@@ -450,6 +490,9 @@ impl Shared {
             Some("agent_message_chunk") => {
                 if let Some(t) = u["content"]["text"].as_str() {
                     self.turn.lock().unwrap().said += t;
+                    if !t.trim().is_empty() {
+                        self.steps.writes();
+                    }
                     (self.on_event)(Event::Text { text: t.into() });
                 }
             }
@@ -457,6 +500,22 @@ impl Shared {
                 let name = u["_meta"]["goose"]["toolCall"]["toolName"].as_str();
                 if let (Some(id), Some(name)) = (u["toolCallId"].as_str(), name) {
                     self.names.lock().unwrap().insert(id.into(), name.into());
+                    let message = u["_meta"]["goose"]["messageId"].as_str().unwrap_or("");
+                    self.steps.tool(id, message, &title(name, &u["rawInput"]), &u["rawInput"]);
+                }
+            }
+            Some("tool_call_update") => {
+                let ok = match u["status"].as_str() {
+                    Some("completed") => true,
+                    Some("failed") => false,
+                    _ => return,
+                };
+                let texts = u["content"].as_array().into_iter().flatten().filter_map(|c| c["content"]["text"].as_str());
+                self.steps.result(u["toolCallId"].as_str().unwrap_or(""), ok, &texts.collect::<Vec<_>>().join("\n"));
+            }
+            Some("usage_update") => {
+                if let (Some(used), Some(size)) = (u["used"].as_u64(), u["size"].as_u64()) {
+                    (self.on_event)(Event::Memory { used, size });
                 }
             }
             _ => {}
@@ -497,15 +556,31 @@ impl Shared {
                 self.turn.lock().unwrap().acted = true;
                 static NEXT: AtomicU64 = AtomicU64::new(1);
                 let ask = NEXT.fetch_add(1, Ordering::Relaxed);
+                let step = self.steps.asks(id_text, "You decide");
                 self.asks.lock().unwrap().insert(
                     ask,
-                    Waiting { rpc_id: id.clone(), tool: tool.into(), args, proposal: proposal.clone() },
+                    Waiting { rpc_id: id.clone(), tool: tool.into(), args, proposal: proposal.clone(), step },
                 );
                 (self.on_event)(Event::Ask { id: ask, proposal });
                 return;
             }
         };
         let _ = self.permission(id, allow);
+    }
+}
+
+/// A tool call in a few words.
+fn title(tool: &str, args: &Value) -> String {
+    let get = |name: &str| args[name].as_str().unwrap_or("").to_owned();
+    match tool.strip_prefix("kothar__").unwrap_or(tool) {
+        "list_files" => "Looks at the files".into(),
+        "read_file" => format!("Reads {}", get("path")),
+        "search_files" => format!("Searches for \"{}\"", get("text")),
+        "edit_file" => format!("Changes {}", get("path")),
+        "write_file" => format!("Writes {}", get("path")),
+        "move_file" => format!("Renames {}", get("from")),
+        "run_command" => format!("Runs {}", get("command")),
+        other => format!("Uses {other}"),
     }
 }
 
