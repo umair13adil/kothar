@@ -2,6 +2,7 @@
 //! copies for "Undo". They stay on this computer until the user deletes them.
 
 use anyhow::{bail, Context, Result};
+use kothar_core::steps::Step;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -25,6 +26,8 @@ pub struct Turn {
     /// `None` when Kothar began, to say what a folder is about.
     pub user: Option<String>,
     pub parts: Vec<Part>,
+    /// For the map.
+    pub steps: Vec<Step>,
 }
 
 /// What the page showed, in order.
@@ -67,6 +70,13 @@ impl Turn {
     pub fn replace_text(&mut self, new: String) {
         self.parts.retain(|p| !matches!(p, Part::Text { .. }));
         self.parts.push(Part::Text { text: new });
+    }
+
+    pub fn set_step(&mut self, step: &Step) {
+        match self.steps.iter_mut().find(|s| s.id == step.id) {
+            Some(s) => *s = step.clone(),
+            None => self.steps.push(step.clone()),
+        }
     }
 
     pub fn reply(&self) -> String {

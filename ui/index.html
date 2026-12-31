@@ -12,6 +12,7 @@
   <button id="to-chat" class="soft" hidden></button>
   <button id="new" class="plain" hidden>New thread</button>
   <span class="gap"></span>
+  <button id="to-map" class="soft" aria-pressed="false" hidden>Map</button>
   <button id="download" class="soft" hidden></button>
   <button id="to-threads" class="soft">Threads</button>
   <button id="to-models" class="soft">Models</button>
@@ -51,18 +52,31 @@
   <div id="home-problem" role="alert"></div>
 </main>
 
-<main id="thread" class="page" hidden>
+<div id="desk" hidden>
+<div id="talk">
+<main id="thread" class="page">
   <h1 id="title"></h1>
   <p id="where" class="muted"></p>
   <div id="chat" role="log" aria-live="polite"></div>
   <p id="working" class="muted" role="status" hidden></p>
 </main>
-<form id="composer" hidden>
+<form id="composer">
   <textarea id="text" rows="1" aria-label="Message"></textarea>
   <select id="model" aria-label="Model"></select>
   <button id="stop" type="button" class="tint" hidden>Stop</button>
   <button id="send" class="coral">Send</button>
 </form>
+</div>
+<aside id="map" aria-label="Map of the steps" hidden>
+  <div class="top"><h2>Live map</h2><button id="map-close" class="plain" aria-label="Close the map">Close</button></div>
+  <div id="memory" hidden>
+    <p id="memory-text"></p>
+    <div class="meter"><i></i></div>
+  </div>
+  <div id="trees"></div>
+  <p id="map-help" class="muted">Send a message, and each step shows up here as it happens.</p>
+</aside>
+</div>
 
 <main id="threads" class="page" hidden>
   <div class="top"><div><h1>Threads</h1><p class="muted">Saved on this computer only, until you delete them.</p></div></div>

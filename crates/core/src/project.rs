@@ -213,6 +213,29 @@ const COMMON: &[&str] = &[
     "works", "would", "you", "your",
 ];
 
+/// The parts of what [`related`] found, each with a title, for the map.
+pub fn parts(found: &str) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = Vec::new();
+    for line in found.lines() {
+        if let Some(name) = line.strip_prefix("--- ").and_then(|l| l.strip_suffix(" ---")) {
+            out.push((name.into(), String::new()));
+        } else if line.contains(", near line ") {
+            out.push((line.into(), String::new()));
+        } else if let Some(last) = out.last_mut() {
+            last.1 += line;
+            last.1.push('\n');
+        }
+    }
+    out
+}
+
+/// What the words of a question say to Kothar, in one line.
+pub fn understood(question: &str) -> String {
+    let words = keywords(question);
+    let look = if words.is_empty() { "It found no words to look for.".into() } else { format!("It looks for: {}.", words.join(", ")) };
+    format!("Kothar works this out from the words you use, without the model. {look}")
+}
+
 /// The places in the project that have most to do with a question, so that the
 /// model starts from the code and not from a guess. Empty if nothing stands out.
 pub fn related(root: &Path, question: &str) -> String {

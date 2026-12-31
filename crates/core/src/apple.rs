@@ -5,13 +5,14 @@
 //! this talks to that program, one JSON message a line.
 
 use crate::agent::{Chat, Event};
+use crate::steps::Steps;
 use anyhow::{bail, Context, Result};
 use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Write};
 use std::path::Path;
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::mpsc::{channel, Receiver};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 /// Not a file name a model could have.
@@ -53,10 +54,14 @@ pub struct Apple {
     stdin: Mutex<Option<ChildStdin>>,
     /// One message each time an answer ends.
     ends: Mutex<Receiver<Result<(), String>>>,
+    steps: Steps,
 }
 
 impl Apple {
-    pub fn start(program: &Path, on_event: impl Fn(Event) + Send + 'static) -> Result<Self> {
+    pub fn start(program: &Path, on_event: impl Fn(Event) + Send + Sync + 'static) -> Result<Self> {
+        let on_event: Arc<dyn Fn(Event) + Send + Sync> = Arc::new(on_event);
+        let steps = Steps::new(on_event.clone(), None);
+        let map = steps.clone();
         let mut child = Command::new(program)
             .arg("chat")
             .stdin(Stdio::piped())
@@ -72,8 +77,10 @@ impl Apple {
             for line in BufReader::new(stdout).lines().map_while(|l| l.ok()) {
                 let Ok(m) = serde_json::from_str::<Value>(&line) else { continue };
                 if let Some(text) = m["text"].as_str() {
+                    map.writes();
                     on_event(Event::Text { text: text.into() });
                 } else if let Some(text) = m["replace"].as_str() {
+                    map.writes();
                     on_event(Event::Replace { text: text.into() });
                 } else if let Some(text) = m["note"].as_str() {
                     on_event(Event::Note { text: text.into() });
@@ -84,7 +91,7 @@ impl Apple {
                 }
             }
         });
-        Ok(Self { child: Mutex::new(child), stdin: Mutex::new(stdin), ends: Mutex::new(rx) })
+        Ok(Self { child: Mutex::new(child), stdin: Mutex::new(stdin), ends: Mutex::new(rx), steps })
     }
 
     fn send(&self, message: Value) -> Result<()> {
@@ -98,8 +105,15 @@ impl Apple {
 impl Chat for Apple {
     fn prompt(&self, earlier: &str, text: &str) -> Result<()> {
         let ends = self.ends.lock().unwrap();
-        self.send(json!({ "prompt": format!("{earlier}{text}") }))?;
-        match ends.recv() {
+        let given: Vec<_> = (!earlier.is_empty()).then(|| ("Earlier in this thread".into(), earlier.into())).into_iter().collect();
+        self.steps.message(text, None, &given);
+        self.steps.model();
+        let end = self.send(json!({ "prompt": format!("{earlier}{text}") })).map(|_| ends.recv());
+        if matches!(end, Ok(Ok(Ok(())))) {
+            self.steps.model_ended();
+        }
+        self.steps.end();
+        match end? {
             Ok(Ok(())) => Ok(()),
             Ok(Err(e)) => bail!(e),
             Err(_) => bail!("Apple Intelligence stopped"),
@@ -134,7 +148,6 @@ impl Drop for Apple {
 mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
-    use std::sync::Arc;
 
     /// Stands in for the Swift program, which only builds on a Mac.
     const FAKE: &str = r#"#!/bin/sh

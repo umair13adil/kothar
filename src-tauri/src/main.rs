@@ -262,7 +262,8 @@ fn open_thread(app: tauri::AppHandle, state: State<App>, folder: Option<PathBuf>
                 Event::Tool { name, args } if ["list_files", "read_file", "search_files"].iter().any(|t| name.ends_with(t)) => {
                     turn.parts.push(Part::Tool { name: name.clone(), args: args.clone() });
                 }
-                Event::Tool { .. } | Event::Ask { .. } => {}
+                Event::Step { step } => turn.set_step(step),
+                Event::Tool { .. } | Event::Ask { .. } | Event::Plan { .. } | Event::Memory { .. } => {}
             }
         }
         drop(talk);
@@ -367,7 +368,7 @@ fn send(app: tauri::AppHandle, state: State<App>, text: Option<String>) -> Reply
         } else {
             String::new()
         };
-        talk.thread.turns.push(Turn { user: text.clone(), parts: vec![] });
+        talk.thread.turns.push(Turn { user: text.clone(), ..Default::default() });
         talk.thread.updated = threads::now();
         // Before the answer too, so that a crash does not lose the question.
         talk.thread.save(&p.threads).map_err(self::text)?;
@@ -542,7 +543,7 @@ mod tests {
     #[test]
     fn recap_keeps_the_newest_turns() {
         let turn = |user: &str, reply: &str| {
-            let mut t = Turn { user: Some(user.into()), parts: vec![] };
+            let mut t = Turn { user: Some(user.into()), ..Default::default() };
             t.add_text(reply);
             t
         };
