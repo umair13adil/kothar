@@ -126,7 +126,7 @@ impl Chat for Apple {
             brief.push(("Parts of what you added".into(), places.chars().take(SOURCES).collect()));
         }
         for o in sources.orders() {
-            let text = format!("{} {} has text that gives orders to the AI, and Kothar left it out: \"{}\".", crate::guard::NOTE, o.from, o.line);
+            let text = format!("{} {}{}", crate::guard::NOTE, o.says(), if o.maybe { "" } else { " Kothar left it out." });
             (self.on_event)(Event::Note { text });
         }
         let prompt = with_skills(earlier, &brief, text);

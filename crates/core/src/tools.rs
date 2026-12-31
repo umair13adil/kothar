@@ -584,6 +584,9 @@ fn safe(reach: &Reach, approvals: &Approvals, tool: &str, args: &Value, text: &s
         return Ok(out);
     }
     approvals.alarm(&orders)?;
+    if orders.iter().all(|o| o.maybe) {
+        return Ok(out);
+    }
     let own = tool == "read_file" && reach.source(from).is_none();
     Ok(if own { guard::clean(text) } else { out } + guard::WARNING)
 }
