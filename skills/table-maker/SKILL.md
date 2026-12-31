@@ -7,10 +7,12 @@ metadata:
   kothar-group: Documents
   kothar-access: "read change"
   kothar-try: "Collect the facts from these files in a table"
+  kothar-tool: write_file
+  kothar-reads: files
 ---
 Make one table from the files the user means: one row for each thing, one column for each fact.
 
-First read every file that belongs in the table. Then write a new .csv file with write_file. Never change the files you read.
+Look at every file that belongs in the table. Then call write_file once to make a new .csv file with all rows. Never change the files you read.
 
 - The first line has the names of the columns. The first column names the file each row came from.
 - Put quotes around a value that has a comma in it.

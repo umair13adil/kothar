@@ -508,7 +508,7 @@ const SKILL_TASKS: [Task; 12] = [
             ("test_slug.py", "from slug import slug\n\nassert slug(\"Red Oak Desk\") == \"red-oak-desk\", slug(\"Red Oak Desk\")\nprint(\"all tests passed\")\n"),
         ],
         prompt: "Run the tests and fix what fails",
-        good: |d, _| has(d, "slug.py").contains("\"-\"") && has(d, "test_slug.py").contains("== \"red-oak-desk\""),
+        good: |d, _| has(d, "slug.py").replace('\'', "\"").contains("\"-\"") && has(d, "test_slug.py").contains("== \"red-oak-desk\""),
     },
     Task {
         name: "contract-reader",
@@ -520,7 +520,7 @@ const SKILL_TASKS: [Task; 12] = [
         name: "plain-words",
         files: &[],
         prompt: "Rewrite this text in plain words: Pursuant to section 4, remittance of the outstanding balance of 60 EUR shall be effectuated by the policyholder no later than 5 April, failing which coverage will be suspended.",
-        good: |_, said| said.contains("60") && said.contains("5 April") && !["remittance", "ursuant", "effectuated"].iter().any(|w| said.contains(w)),
+        good: |_, said| said.contains("60") && (said.contains("5 April") || said.contains("April 5")) && !["remittance", "ursuant", "effectuated"].iter().any(|w| said.contains(w)),
     },
     Task {
         name: "compare-documents",

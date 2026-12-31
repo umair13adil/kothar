@@ -7,10 +7,12 @@ metadata:
   kothar-group: Documents
   kothar-access: "read change"
   kothar-try: "Rename the invoices by date and sender"
+  kothar-tool: move_file
+  kothar-reads: files
 ---
 For each invoice find four things in the file: the sender, the date of the invoice, the total and its currency. The sender is who wants the money, not the customer.
 
-When asked to rename or sort: read each invoice, then rename it with move_file, one file after the other, to YYYY-MM-DD-sender.ext. Keep the ending of the file. The first part is the date of the invoice, not the day it is due. Write the sender in lower case with "-" between words.
+When asked to rename or sort: call move_file once for each invoice, with the new name YYYY-MM-DD-sender and the same ending. For example, scan.pdf from Oak Works becomes 2025-01-31-oak-works.pdf. Never change the text in an invoice. The first part is the date of the invoice, not the day it is due. Write the sender in lower case with "-" between words.
 
 When asked for totals: show each amount, then one sum for each currency. Never add different currencies.
 

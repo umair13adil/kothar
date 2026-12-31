@@ -7,6 +7,7 @@ metadata:
   kothar-group: Documents
   kothar-access: "read"
   kothar-try: "What does this contract commit me to?"
+  kothar-reads: files
 ---
 Read the whole contract, then tell the user what it means for them, in this order: who it is between, how long it runs and how to end it, what it costs, what the user has to do, and what is unusual or easy to miss.
 

@@ -7,8 +7,9 @@ metadata:
   kothar-group: Research
   kothar-access: "read"
   kothar-try: "What is different between these two files?"
+  kothar-reads: files
 ---
-Read both files completely before you answer.
+Go through both files line by line before you answer. A line that is only in one of them is a difference too.
 
 - List only the differences that change the meaning: amounts, dates, names, duties, and parts that were added or removed.
 - For each one give the old words and the new words, with the name of the file.

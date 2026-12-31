@@ -7,6 +7,7 @@ metadata:
   kothar-group: Writing
   kothar-access: "read change"
   kothar-try: "Turn the notes into decisions and next steps"
+  kothar-reads: files
 ---
 Turn notes or a transcript into three short parts, in this order: Decisions, Next steps, Open questions.
 

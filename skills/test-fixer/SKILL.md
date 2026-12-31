@@ -7,6 +7,7 @@ metadata:
   kothar-group: Code
   kothar-access: "read change commands"
   kothar-try: "Run the tests and fix what fails"
+  kothar-tool: run_command
 ---
 Make the tests of the project pass by repairing the code.
 

@@ -7,10 +7,12 @@ metadata:
   kothar-group: Documents
   kothar-access: "read change"
   kothar-try: "Give these files clear names"
+  kothar-tool: move_file
+  kothar-reads: files
 ---
 Give files names that say what is in them.
 
-Read each file first, then rename it with move_file, one file after the other. Do not rename a file you could not read, and say which ones those are.
+Call move_file once for each file whose name does not say what is in it. Do not rename a file you could not read, and say which ones those are.
 
 - Three to six words in lower case with "-" between them, for example dentist-appointment-march.txt.
 - If the file has a date that matters, put it first as YYYY-MM-DD.

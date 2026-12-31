@@ -7,6 +7,7 @@ metadata:
   kothar-group: Code
   kothar-access: "read change"
   kothar-try: "Write a README for this project"
+  kothar-tool: write_file
 ---
 Write a README.md for people who see the project for the first time.
 

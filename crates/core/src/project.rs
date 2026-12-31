@@ -392,6 +392,41 @@ fn all_papers(root: &Path, question: &str) -> Option<String> {
     Some(out)
 }
 
+/// The text of the documents in the folder, for a job that needs it: the ones
+/// the user names, or all. A small model likes to search for a word or two
+/// instead, and misses the rest. Code is left out. Empty if there is nothing.
+pub fn contents(root: &Path, question: &str) -> String {
+    let asked = question.to_lowercase();
+    let texts = [".txt", ".md", ".rst", ".csv", ".tsv"];
+    let mut files: Vec<String> = tools::files(root)
+        .into_iter()
+        .filter(|f| documents::is_document(f) || texts.iter().any(|e| f.to_lowercase().ends_with(e)))
+        .collect();
+    let named = |f: &String| asked.contains(f.to_lowercase().rsplit('/').next().unwrap_or_default());
+    if files.iter().any(named) {
+        files.retain(named);
+    }
+    let ahead = files.iter().filter(|f| documents::is_document(f)).take(60).map(|f| root.join(f)).collect();
+    documents::read_ahead(ahead, Duration::from_secs(15));
+    let share = (MAX_PAPERS / files.len().max(1)).max(400);
+    let (mut out, mut left) = (String::new(), Vec::new());
+    for name in &files {
+        let path = root.join(name);
+        let small = path.metadata().is_ok_and(|m| m.len() < 2_000_000);
+        let text = if documents::is_document(name) { documents::known_text(&path) } else if small { std::fs::read_to_string(&path).ok() } else { None };
+        match text {
+            Some(t) if out.len() < MAX_PAPERS => out += &format!("--- {name} ---\n{}\n", gist(&t, share)),
+            _ => left.push(name.as_str()),
+        }
+    }
+    if !out.is_empty() && !left.is_empty() {
+        let more = left.len().saturating_sub(30);
+        left.truncate(30);
+        out += &format!("Not shown here: {}{}\n", left.join(", "), if more > 0 { format!(" and {more} more") } else { String::new() });
+    }
+    out
+}
+
 /// The paper itself says that it was paid. Small models read over it.
 fn says_paid(text: &str) -> bool {
     let marks = ["paid on ", "paid in full", "payment received", "bezahlt am ", "betrag dankend erhalten", "payé le ", "pagado el "];
@@ -454,7 +489,7 @@ fn where_it_starts(root: &Path, window: usize) -> String {
 
 pub fn asks_for_a_change(question: &str) -> bool {
     let verbs = [
-        "add", "change", "convert", "correct", "create", "delete", "edit", "fix", "implement", "insert", "make", "move", "put",
+        "add", "change", "collect", "convert", "correct", "create", "delete", "edit", "fix", "implement", "insert", "make", "move", "put",
         "refactor", "remove", "rename", "replace", "rewrite", "save", "set", "sort", "translate", "update", "write",
     ];
     let lower = question.to_lowercase();
@@ -616,6 +651,17 @@ mod tests {
             assert!(o.contains(want), "{want} is missing in {o}");
         }
         assert!(!o.contains("do not show") && !o.contains("Not needed") && o.len() < MAX_CHARS + 500);
+    }
+
+    #[test]
+    fn gives_the_whole_text_for_a_job() {
+        let long = "word 7\n".repeat(5_000);
+        let (t, _) = project(&[("a.txt", "Transport is included."), ("b.md", "Warranty"), ("long.txt", &long), ("main.py", "code")]);
+        let root = tools::canonical_root(t.path()).unwrap();
+        let all = contents(&root, "What is different?");
+        assert!(all.contains("Transport is") && all.contains("--- b.md ---") && !all.contains("code") && all.len() < MAX_PAPERS * 2);
+        assert_eq!(contents(&root, "Look at A.txt please"), "--- a.txt ---\nTransport is included.\n");
+        assert_eq!(parts(&all).len(), 3);
     }
 
     #[test]

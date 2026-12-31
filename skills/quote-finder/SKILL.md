@@ -7,6 +7,7 @@ metadata:
   kothar-group: Research
   kothar-access: "read"
   kothar-try: "Answer from my files, with quotes:"
+  kothar-reads: files
 ---
 Answer only from the files in the folder, never from what you know.
 

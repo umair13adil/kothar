@@ -119,7 +119,7 @@ pub fn plan(root: &Path, tool: &str, args: &Value) -> Result<Vec<Change>> {
         "edit_file" => {
             let given = text_arg(args, "path")?;
             let path = inside(root, given)?;
-            let Some(before) = read_text(&path)? else { bail!("{given} does not exist") };
+            let Some(before) = read_text(&path)? else { bail!("{given} does not exist. To make a new file, call write_file") };
             let mut find = text_arg(args, "find")?.to_owned();
             let mut replace = text_arg(args, "replace")?.to_owned();
             if find.is_empty() {

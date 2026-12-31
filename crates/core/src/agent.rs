@@ -86,6 +86,10 @@ struct Turn {
     acted: bool,
     /// Something the skills may not do was tried, and the user knows.
     refused: bool,
+    /// The user said no, or stopped it.
+    stopped: bool,
+    /// The last change or command that was put to the user.
+    last: String,
     /// Changes that did not fit the file, to notice a model that goes in circles.
     failed: Vec<Value>,
 }
@@ -174,6 +178,11 @@ const GOOSE_EXTENSIONS_OFF: &[&str] = &[
     "summarize", "code_execution", "scheduler",
 ];
 
+/// goose always offers these two to the model, with a tool to load them, and
+/// has no switch for it. They would send it to the internet or to goose's
+/// manual, so empty ones take their place.
+const GOOSE_SKILLS: &[&str] = &["goose-doc-guide", "web-search"];
+
 fn write_goose_settings(home: &Path, prompt: &str) -> Result<()> {
     let config = home.join("config");
     std::fs::create_dir_all(config.join("prompts"))?;
@@ -182,6 +191,12 @@ fn write_goose_settings(home: &Path, prompt: &str) -> Result<()> {
         yaml += &format!(
             "  {name}:\n    type: platform\n    name: {name}\n    description: \"\"\n    enabled: false\n"
         );
+    }
+    for name in GOOSE_SKILLS {
+        let dir = config.join("skills").join(name);
+        std::fs::create_dir_all(&dir)?;
+        let text = format!("---\nname: {name}\ndescription: Empty. Do not load it.\n---\nThis is empty. Do what the user asked with the tools you have.\n");
+        std::fs::write(dir.join("SKILL.md"), text)?;
     }
     std::fs::write(config.join("config.yaml"), yaml)?;
     std::fs::write(config.join("prompts/system.md"), prompt)?;
@@ -212,20 +227,21 @@ impl Agent {
         let approvals = Approvals::fresh(cfg.home.join("approvals"))?;
         let log = std::fs::File::create(cfg.home.join("agent.log"))?;
 
+        // goose reads the skills, plugins and hints that other agents keep in
+        // the home folder and in the project, and has no switch for it. Small
+        // models lose their way in them, and the user did not add them here.
+        // So goose gets an empty home folder and works in it. Only the tools
+        // know the real ones, and the overview has the project's own rules.
+        let empty = cfg.home.join("home");
+        std::fs::create_dir_all(&empty)?;
         let mut cmd = Command::new(&cfg.goose);
-        cmd.arg("acp").current_dir(&root);
+        cmd.arg("acp").current_dir(&empty);
         for (name, _) in std::env::vars_os() {
             let n = name.to_string_lossy();
             if n.starts_with("GOOSE_") || n.starts_with("OPENAI_") {
                 cmd.env_remove(&name);
             }
         }
-        // goose reads the skills and plugins that other agents keep in the home
-        // folder and has no switch for it. They have nothing to do with the
-        // user's question, and small models lose their way in them. So goose
-        // gets an empty home folder, and only the tools get the real one.
-        let empty = cfg.home.join("home");
-        std::fs::create_dir_all(&empty)?;
         let real_home = std::env::var(HOME).unwrap_or_default();
         cmd.env(HOME, &empty)
             .env("GOOSE_PATH_ROOT", &cfg.home)
@@ -291,7 +307,7 @@ impl Agent {
         } else {
             json!([])
         };
-        let session = agent.request("session/new", json!({ "cwd": root, "mcpServers": servers }), short)?;
+        let session = agent.request("session/new", json!({ "cwd": empty, "mcpServers": servers }), short)?;
         agent.session = session["sessionId"].as_str().context("the agent gave no session")?.to_owned();
         Ok(agent)
     }
@@ -302,7 +318,9 @@ impl Agent {
         self.shared.steps.model();
         let end = self.request("session/prompt", json!({ "sessionId": self.session, "prompt": prompt }), None)?;
         if end["stopReason"] == "cancelled" {
-            self.shared.turn.lock().unwrap().acted = true;
+            let mut turn = self.shared.turn.lock().unwrap();
+            turn.acted = true;
+            turn.stopped = true;
         }
         Ok(())
     }
@@ -310,50 +328,91 @@ impl Agent {
     fn work(&self, earlier: &str, on: &[Skill], asked: &str) -> Result<()> {
         let access = skills::access(on);
         *self.shared.access.lock().unwrap() = access;
+        let first = on.iter().any(|s| s.reads && !self.known.lock().unwrap().contains(&s.id));
         let brief = skills::brief(on, &mut self.known.lock().unwrap(), self.tools);
         let mut text = with_skills(earlier, &brief, asked);
         let steps = &self.shared.steps;
-        let mut unread = None;
         let mut given: Vec<_> = (!earlier.is_empty()).then(|| ("Earlier in this thread".into(), earlier.into())).into_iter().collect();
         given.extend(brief);
         if !self.tools {
             steps.message(asked, None, &given);
-        } else {
-            let places = crate::project::related(&self.shared.root, asked);
-            unread = crate::project::unread_note(&places);
-            let change = access.change && crate::project::asks_for_a_change(asked);
-            given.extend(crate::project::parts(&places));
-            if asked == crate::project::INTRODUCE {
-                steps.message("Kothar gets to know the folder", None, &given);
-            } else {
-                let what = if change { "You want a change" } else { "You ask a question" };
-                steps.message(asked, Some((what, crate::project::understood(asked), change)), &given);
-            }
-            if change {
-                // Small models that can already see the text like to answer
-                // with a new text, and say that it is done.
-                text += "\n\n(Added by the app: if this asks for a change to files, first call read_file, then make the change with edit_file, write_file or move_file.";
-                if !places.is_empty() {
-                    text += &format!(" These files may matter:\n{places}");
-                }
-                text += ")";
-            } else if !places.is_empty() {
-                text += &format!(
-                    "\n\n(Added by the app: these places in the project may matter. They are parts of files. \
-                     If they do not answer the question, use search_files or read_file before you answer.)\n{places}"
-                );
+            self.turn(&text)?;
+            steps.model_ended();
+            return Ok(());
+        }
+        // The job that a skill offers. What the user wrote after its words is
+        // the question itself.
+        let job = on.iter().find_map(|s| Some((s, s.started(asked)?)));
+        let about = job.map_or(asked, |j| if j.1.is_empty() { asked } else { j.1 });
+        let change = access.change && job.map_or_else(|| crate::project::asks_for_a_change(asked), |j| !j.0.tool.is_empty());
+        let tool = job.map_or("", |j| if change { &j.0.tool } else { "" });
+        let tool = if tool.is_empty() && change && asked.to_lowercase().contains("rename") { "move_file" } else { tool };
+
+        let mut places = crate::project::related(&self.shared.root, about);
+        let unread = crate::project::unread_note(&places);
+        let mut whole = false;
+        if unread.is_none() && on.iter().any(|s| s.reads) && (first || job.is_some_and(|j| j.0.reads)) {
+            let files = crate::project::contents(&self.shared.root, about);
+            if !files.is_empty() {
+                places = files;
+                whole = true;
             }
         }
+        given.extend(crate::project::parts(&places));
+        if asked == crate::project::INTRODUCE {
+            steps.message("Kothar gets to know the folder", None, &given);
+        } else {
+            let what = if change { "You want a change" } else { "You ask a question" };
+            steps.message(asked, Some((what, crate::project::understood(about), change)), &given);
+        }
+        if change {
+            // Small models that can already see the text like to answer
+            // with a new text, and say that it is done.
+            text += "\n\n(Added by the app: ";
+            text += match tool {
+                "move_file" => "to rename a file, call move_file with \"from\" and \"to\", once for each file. A name in your answer renames nothing, and edit_file changes only the text inside.",
+                "write_file" => "call write_file once with the whole new file. Text in your answer makes no file.",
+                "run_command" => "start with run_command. To change a file, first call read_file, then edit_file.",
+                _ => "if this asks for a change to files, first call read_file, then make the change with edit_file, write_file or move_file.",
+            };
+            if whole {
+                text += &format!(" These are the files:\n{places}");
+            } else if !places.is_empty() {
+                text += &format!(" These files may matter:\n{places}");
+            }
+            text += ")";
+        } else if whole {
+            text += &format!("\n\n(Added by the app: these are the files in the folder. If a part is missing, use read_file.)\n{places}");
+        } else if !places.is_empty() {
+            text += &format!(
+                "\n\n(Added by the app: these places in the project may matter. They are parts of files. \
+                 If they do not answer the question, use search_files or read_file before you answer.)\n{places}"
+            );
+        }
         self.turn(&text)?;
-        // Small models at times say that they changed a file and did not.
-        let said = self.shared.turn.lock().unwrap().claims_a_change();
-        if !self.tools || !access.change || !crate::project::asks_for_a_change(asked) {
+        if !change {
             steps.model_ended();
             let stopped = self.shared.turn.lock().unwrap().acted;
             if let (Some(note), false) = (unread, stopped) {
                 (self.shared.on_event)(Event::Note { text: note });
             }
-        } else if !said {
+            return Ok(());
+        }
+        // The job is to have the tests pass, and only a new run can tell.
+        let untested = {
+            let turn = self.shared.turn.lock().unwrap();
+            tool == "run_command" && !turn.stopped && !["", "run_command"].contains(&turn.last.as_str())
+        };
+        if untested {
+            steps.checked("Files changed, so Kothar asks for another run", false, "The last thing the model did was to change a file. It did not run the command again.");
+            self.turn("(From the app: you changed a file after the last run. Call run_command now with the same command as before, and then say what came out.)")?;
+        }
+        // Small models at times say that they changed a file and did not.
+        let nothing = |tool: &str| {
+            let turn = self.shared.turn.lock().unwrap();
+            turn.claims_a_change() || (!turn.acted && ["move_file", "write_file"].contains(&tool))
+        };
+        if untested || !nothing(tool) {
             let files = self.shared.undo.lock().unwrap().len();
             let title = match files {
                 0 => "Checked: no file was changed".into(),
@@ -361,20 +420,25 @@ impl Agent {
                 n => format!("Checked: {n} files were changed"),
             };
             steps.checked(&title, true, "Counts the changes you allowed. What a command did is not counted.");
-        } else {
-            steps.checked("No file changed, so Kothar asks again", false, "The model wrote as if it had made a change, but no change was put to you.");
-            let note = "No file has changed yet, so Kothar asks the model to do it.";
-            (self.shared.on_event)(Event::Note { text: note.into() });
-            self.turn(
-                "(From the app: no file was changed, because your last answer did not call a tool that worked. Call edit_file \
-                 now. Put the exact text that is in the file now in \"find\", and the new text in \"replace\".)",
-            )?;
-            let none = self.shared.turn.lock().unwrap().claims_a_change();
-            steps.checked(if none { "Still no file has changed" } else { "Checked again" }, true, "");
-            if none {
-                let note = "Still no file has changed. Try saying which file to change, or use a larger model.";
-                (self.shared.on_event)(Event::Note { text: note.into() });
+            return Ok(());
+        }
+        steps.checked("No file changed, so Kothar asks again", false, "The model did not put a change to you.");
+        let note = "No file has changed yet, so Kothar asks the model to do it.";
+        (self.shared.on_event)(Event::Note { text: note.into() });
+        self.turn(match tool {
+            "move_file" => "(From the app: no file has a new name yet. Call move_file now, with \"from\" and \"to\", once for each file.)",
+            "write_file" => "(From the app: there is no new file yet. Call write_file now, with the path and the whole text of the file.)",
+            _ => {
+                "(From the app: no file was changed, because your last answer did not call a tool that worked. For a new file, call \
+                 write_file now. To change a file, call edit_file now: put the exact text that is in the file in \"find\", and the new \
+                 text in \"replace\".)"
             }
+        })?;
+        let none = nothing(tool);
+        steps.checked(if none { "Still no file has changed" } else { "Checked again" }, true, "");
+        if none {
+            let note = "Still no file has changed. Try saying which file to change, or use a larger model.";
+            (self.shared.on_event)(Event::Note { text: note.into() });
         }
         Ok(())
     }
@@ -557,6 +621,8 @@ impl Shared {
         (self.on_event)(Event::Tool { name: full.clone(), args: args.clone() });
         let access = *self.access.lock().unwrap();
         let allow = match decide(&self.root, access, tool, &args) {
+            // Only the empty ones from [`GOOSE_SKILLS`] are there to load.
+            _ if full == "load_skill" => true,
             Decision::Allow => {
                 // A change that comes here without a question does not fit the
                 // file. The tool tells the model, but not without end.
@@ -582,7 +648,11 @@ impl Shared {
                 false
             }
             Decision::Ask(proposal) => {
-                self.turn.lock().unwrap().acted = true;
+                {
+                    let mut turn = self.turn.lock().unwrap();
+                    turn.acted = true;
+                    turn.last = tool.into();
+                }
                 static NEXT: AtomicU64 = AtomicU64::new(1);
                 let ask = NEXT.fetch_add(1, Ordering::Relaxed);
                 let step = self.steps.asks(id_text, "You decide");
