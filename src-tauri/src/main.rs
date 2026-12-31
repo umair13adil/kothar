@@ -220,12 +220,13 @@ fn open_thread(app: tauri::AppHandle, state: State<App>, folder: Option<PathBuf>
     let _one = state.changing.lock().unwrap();
     let p = places(&app).map_err(text)?;
     let model = state.model.lock().unwrap().clone().ok_or("Choose a model first.")?;
-    let saved = id.map(|id| threads::read(&p.threads, &id)).transpose().map_err(text)?;
     close_chat(&state);
     let (opened, id, undo, folder) = {
         let mut talk = state.talk.lock().unwrap();
-        if let Some(t) = saved {
-            talk.thread = t;
+        // An answer may have been on its way. Keep the part that is here.
+        talk.thread.save(&p.threads).map_err(text)?;
+        if let Some(id) = id {
+            talk.thread = threads::read(&p.threads, &id).map_err(text)?;
         } else if !keep {
             talk.thread = Thread::new(folder);
         }
