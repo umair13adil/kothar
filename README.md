@@ -54,6 +54,12 @@ We mean something more personal. The agent works at *your* desk, on *your* files
 
 ![Kothar on Windows shows a two-line code fix, then asks before it goes online to push it](docs/images/agent.png)
 
+**You can watch it work.** A live map next to the chat grows with every step: what Kothar understood, which files it opened, what the model holds in its memory, and where it waits for you.
+
+![The live map next to the chat: a tree of finished steps, one step in yellow that waits for a yes, and dashed steps that are still to come](docs/images/live-map.png)
+
+*This picture is not a preview. It is the app as it works today.*
+
 **Memory you can read.** What Kothar remembers is kept in plain notes. Open them, edit them, delete them.
 
 ![The Memory page: short notes with Edit and Delete, and one new note waiting for a yes](docs/images/memory.png)
