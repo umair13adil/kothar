@@ -1,0 +1,18 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "version": "1.0.0",
+  "identifier": "com.umairadil.kothar",
+  "bundle": {
+    "targets": ["app"],
+    "category": "Productivity",
+    "copyright": "2027 Umair Adil",
+    "resources": { "engines/": null, "engines/llama/": "engines/llama/", "engines/apple/": "engines/apple/" },
+    "externalBin": ["bin/kothar-helper"],
+    "macOS": {
+      "bundleVersion": "1",
+      "hardenedRuntime": true,
+      "infoPlist": "appstore/Info.plist",
+      "files": { "embedded.provisionprofile": "appstore/embedded.provisionprofile" }
+    }
+  }
+}

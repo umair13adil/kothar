@@ -1,5 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod access;
 mod settings;
 mod threads;
 
@@ -95,7 +96,8 @@ fn places(app: &tauri::AppHandle) -> anyhow::Result<Places> {
     Ok(Places {
         helper: kothar_core::edition::helper()?,
         llama: engines.join("llama").join(format!("llama-server{exe}")),
-        goose: engines.join("goose").join(format!("goose{exe}")),
+        // The App Store edition has its own agent instead, see `own_agent`.
+        goose: if kothar_core::edition::store() { kothar_core::edition::helper()? } else { engines.join("goose").join(format!("goose{exe}")) },
         apple: engines.join("apple").join("kothar-apple"),
         threads: data.join("threads"),
         skills: data.join("skills"),
@@ -199,6 +201,7 @@ fn use_model(app: tauri::AppHandle, state: State<App>, id: String) -> Reply<()> 
                 models: local.iter().map(|m| (m.id.clone(), m.path.clone())).collect(),
                 log: p.data.join("model-server.log"),
                 context: context(),
+                socket: kothar_core::edition::store(),
             })
             .map_err(text)?;
             *server = Some(Server { llama: Arc::new(llama), ids: local.into_iter().map(|m| m.id).collect() });
@@ -282,6 +285,7 @@ fn open_thread(app: tauri::AppHandle, state: State<App>, start: Start) -> Reply<
     let p = places(&app).map_err(text)?;
     let model = state.model.lock().unwrap().clone().ok_or("Choose a model first.")?;
     close_chat(&state);
+    access::keep(&p.data, start.folder.iter().chain(&start.sources));
     let unknown = unknown(&start.sources);
     let (opened, thread, undo, said) = {
         let mut talk = state.talk.lock().unwrap();
@@ -460,6 +464,7 @@ struct Changed {
 fn change_context(app: tauri::AppHandle, state: State<App>, add: Vec<PathBuf>, remove: Vec<PathBuf>, work_in: Option<PathBuf>) -> Reply<Changed> {
     let _one = state.changing.lock().unwrap();
     let p = places(&app).map_err(text)?;
+    access::keep(&p.data, add.iter().chain(&work_in));
     let (context, said, stopped) = {
         let mut talk = state.talk.lock().unwrap();
         let before = (talk.thread.folder.clone(), talk.thread.sources.clone());
@@ -789,6 +794,7 @@ fn add_model(app: tauri::AppHandle, path: PathBuf) -> Reply<String> {
     let p = places(&app).map_err(text)?;
     let m = library::describe(&path, None, "Your file")
         .ok_or("Kothar cannot chat with this file. It needs a chat model in the GGUF format.")?;
+    access::keep(&p.data, [&path]);
     Settings::change(&p.data, |s| {
         if !s.files.contains(&path) {
             s.files.push(path);
@@ -847,7 +853,7 @@ fn apple_settings() -> Reply<()> {
 /// Opens the privacy policy in the browser. Apple asks for a way to it in the app.
 #[tauri::command(async)]
 fn privacy() -> Reply<()> {
-    let page = "https://github.com/umair13adil/kothar-local-ai-agent/blob/main/PRIVACY.md";
+    let page = "https://www.seednseeds.com/kothar/privacy/";
     let mut cmd = std::process::Command::new(if cfg!(target_os = "macos") { "open" } else if cfg!(windows) { "explorer" } else { "xdg-open" });
     cmd.arg(page).spawn().map(drop).map_err(text)
 }
@@ -857,6 +863,10 @@ fn main() {
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .manage(App::default())
+        .setup(|app| {
+            access::reopen(&places(app.handle())?.data);
+            Ok(())
+        })
         .invoke_handler(tauri::generate_handler![
             setup, use_model, open_thread, change_context, set_mode, family, list_threads, read_thread, rename_thread, delete_thread, export_thread, send, next_questions, answer, stop, undo, made, open_made, formats, ask_for_format, get_model, stop_download, add_model, apple_settings,
             privacy, list_skills, look_at_skill, add_skill, remove_skill, read_skill_file, save_skill

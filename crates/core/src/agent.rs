@@ -362,6 +362,9 @@ impl Agent {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(log);
+        if let Some(s) = &cfg.endpoint.socket {
+            cmd.env("KOTHAR_SOCKET", s);
+        }
         hide_console(&mut cmd);
         let mut child = cmd
             .spawn()

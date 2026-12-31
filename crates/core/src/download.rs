@@ -31,6 +31,15 @@ fn part(dir: &Path, m: &Entry) -> PathBuf {
     dir.join(format!("{}.part", m.file))
 }
 
+/// The system's certificates, which also work behind a company's proxy. On a
+/// Mac, the encryption is the system's too.
+pub fn tls() -> ureq::tls::TlsConfig {
+    let made = ureq::tls::TlsConfig::builder().root_certs(ureq::tls::RootCerts::PlatformVerifier);
+    #[cfg(target_os = "macos")]
+    let made = made.provider(ureq::tls::TlsProvider::NativeTls);
+    made.build()
+}
+
 /// How much of a stopped download is already here.
 pub fn started(dir: &Path, m: &Entry) -> u64 {
     part(dir, m).metadata().map(|f| f.len()).unwrap_or(0)
@@ -72,10 +81,7 @@ fn fetch(dir: &Path, m: &Entry, url: &str, stop: &AtomicBool, on: impl Fn(Progre
             .user_agent(concat!("Kothar/", env!("CARGO_PKG_VERSION")))
             .timeout_connect(Some(Duration::from_secs(20)))
             .timeout_global(Some(PIECE_LIMIT))
-            .tls_config(
-                // The system's certificates, which also work behind a company's proxy.
-                ureq::tls::TlsConfig::builder().root_certs(ureq::tls::RootCerts::PlatformVerifier).build(),
-            )
+            .tls_config(tls())
             .build(),
     );
     let mut file = OpenOptions::new().create(true).append(true).open(&part)?;

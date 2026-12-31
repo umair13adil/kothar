@@ -488,7 +488,7 @@ fn get(url: &str) -> Result<String> {
             .user_agent(concat!("Kothar/", env!("CARGO_PKG_VERSION")))
             .timeout_global(Some(Duration::from_secs(20)))
             .max_redirects(0)
-            .tls_config(ureq::tls::TlsConfig::builder().root_certs(ureq::tls::RootCerts::PlatformVerifier).build())
+            .tls_config(crate::download::tls())
             .build(),
     );
     let mut reply = match http.get(url).call() {

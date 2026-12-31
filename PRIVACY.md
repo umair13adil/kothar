@@ -11,7 +11,7 @@ Kothar works on your computer. We, its makers, get no data from it: it has no ac
 - To install a package that you allowed, pip or npm connects to its own server. The edition in the Mac App Store does not do this.
 - To ask us for a new kind of file, Kothar opens a page on GitHub in your browser. You see the text and send it yourself, and it is public there.
 
-**How to delete everything.** Delete a chat in Kothar to remove it with its saved steps. To remove the rest, delete the app and its folder: `~/Library/Application Support/app.kothar.desktop`, or for the edition in the Mac App Store `~/Library/Containers/app.kothar.desktop`.
+**How to delete everything.** Delete a chat in Kothar to remove it with its saved steps. To remove the rest, delete the app and its folder: `~/Library/Application Support/app.kothar.desktop`, or for the edition in the Mac App Store `~/Library/Containers/com.umairadil.kothar`.
 
 **Questions.** Open an issue at [github.com/umair13adil/kothar-local-ai-agent](https://github.com/umair13adil/kothar-local-ai-agent/issues). It is public, so leave out anything private.
 
