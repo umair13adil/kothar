@@ -263,6 +263,7 @@ type Talk = (Arc<Agent>, mpsc::Receiver<Event>);
 
 fn start_agent(engines: &Path, source: &dyn ModelSource, model: &str, folder: &Path) -> Result<Talk> {
     let home = std::env::temp_dir().join(format!("kothar-probe-agent-{}", std::process::id()));
+    let undo = Arc::new(std::sync::Mutex::new(kothar_core::undo::Undo::open(home.join("undo"))));
     let (tx, rx) = mpsc::channel();
     let agent = Arc::new(Agent::start(
         &AgentConfig {
@@ -274,6 +275,7 @@ fn start_agent(engines: &Path, source: &dyn ModelSource, model: &str, folder: &P
             model: model.to_owned(),
             context: CONTEXT,
             tools: true,
+            undo,
         },
         move |e| drop(tx.send(e)),
     )?);
@@ -282,7 +284,7 @@ fn start_agent(engines: &Path, source: &dyn ModelSource, model: &str, folder: &P
 
 fn turn((agent, rx): &Talk, prompt: &str, limit: Duration, allow: impl Fn(&Proposal) -> bool) -> Result<Run> {
     let (worker, prompt) = (Arc::clone(agent), prompt.to_owned());
-    let done = std::thread::spawn(move || worker.prompt(&prompt));
+    let done = std::thread::spawn(move || worker.prompt("", &prompt));
     let mut run = Run { text: String::new(), asked: 0, tools: vec![] };
     let end = Instant::now() + limit;
     while !done.is_finished() {

@@ -1,6 +1,6 @@
 const { invoke } = window.__TAURI__.core;
 const { listen } = window.__TAURI__.event;
-const { open } = window.__TAURI__.dialog;
+const { open, save: saveAs } = window.__TAURI__.dialog;
 
 const APPLE = "apple-intelligence";
 const $ = (id) => document.getElementById(id);
@@ -12,6 +12,7 @@ let ready = Promise.resolve(false); // Settles once the model is loaded.
 let thread = null; // { folder, tools }, or null when none is open.
 let download = null; // { id, got, total, checking } while one runs.
 let after = null; // What to do when the download is done.
+let opened = null; // The id of the open thread.
 let picked = null; // The choice on the welcome page.
 let bubble = null; // The reply being written.
 let getting = null; // Settles when the model has said what the folder is about.
@@ -40,18 +41,20 @@ const nameOf = (id) => (id === APPLE ? "Apple Intelligence" : (local(id) ?? offe
 /* Pages */
 
 function show(page) {
-  for (const id of ["welcome", "home", "thread", "models"]) $(id).hidden = id !== page;
+  for (const id of ["welcome", "home", "thread", "threads", "models"]) $(id).hidden = id !== page;
   $("composer").hidden = page !== "thread";
   $("bar").hidden = page === "welcome";
   $("to-chat").hidden = $("new").hidden = !thread;
-  for (const [id, p] of [["to-chat", "thread"], ["to-models", "models"]]) {
+  for (const [id, p] of [["to-chat", "thread"], ["to-threads", "threads"], ["to-models", "models"]]) {
     if (p === page) $(id).setAttribute("aria-current", "page");
     else $(id).removeAttribute("aria-current");
   }
   if (page === "thread") $("text").focus();
+  if (page === "home") drawLatest();
+  if (page === "threads") drawThreads();
 }
 
-const pages = { welcome: "welcome-problem", home: "home-problem", models: "models-problem" };
+const pages = { welcome: "welcome-problem", home: "home-problem", models: "models-problem", threads: "threads-problem" };
 
 function problem(e) {
   const card = el("div", "card ask");
@@ -80,6 +83,134 @@ function drawFolders() {
     b.append(leaf(f), el("span", "", f));
     return b;
   }));
+}
+
+/* Saved threads */
+
+function when(seconds) {
+  const d = new Date(seconds * 1000);
+  const days = Math.round((new Date().setHours(0, 0, 0, 0) - new Date(d).setHours(0, 0, 0, 0)) / 864e5);
+  if (days === 0) return `today, ${d.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })}`;
+  if (days === 1) return "yesterday";
+  return d.toLocaleDateString([], { day: "numeric", month: "short", year: "numeric" });
+}
+
+function threadButton(t) {
+  const b = button("", "folder", () => openSaved(t.id));
+  b.append(el("b", "", t.title), el("span", "", `${t.folder ? leaf(t.folder) : "Chat"}, ${when(t.updated)}`));
+  if (t.found) b.append(el("span", "", t.found));
+  return b;
+}
+
+async function drawLatest() {
+  const all = await invoke("list_threads", { search: "" }).catch(() => []);
+  $("latest").hidden = !all.length;
+  $("last-threads").replaceChildren(...all.slice(0, 4).map(threadButton));
+}
+
+let looking = 0;
+async function drawThreads() {
+  const mine = ++looking;
+  const search = $("search").value.trim();
+  let all;
+  try {
+    all = await invoke("list_threads", { search });
+  } catch (e) {
+    return problem(e);
+  }
+  if (mine !== looking) return; // Typed on meanwhile.
+  const none = search ? `No thread has "${search}" in it.` : "No threads yet. They are saved here as soon as you write something.";
+  $("found").replaceChildren(...(all.length ? all.map(savedRow) : [el("p", "muted", none)]));
+}
+$("search").oninput = drawThreads;
+
+function savedRow(t) {
+  const row = el("div", "saved");
+  const small = (text, onclick) => {
+    const b = button(text, "plain", onclick);
+    b.setAttribute("aria-label", `${text}: ${t.title}`);
+    return b;
+  };
+  const normal = () => row.replaceChildren(threadButton(t), small("Rename", rename), small("Export", () => exportThread(t)), small("Delete", remove));
+  const rename = () => {
+    const name = el("input");
+    name.value = t.title;
+    name.setAttribute("aria-label", "New name");
+    const save = async () => {
+      if (!name.value.trim()) return;
+      try {
+        await invoke("rename_thread", { id: t.id, title: name.value });
+        t.title = name.value.trim();
+        normal();
+      } catch (e) {
+        problem(e);
+      }
+    };
+    name.onkeydown = (ev) => {
+      if (ev.key === "Enter" && !ev.isComposing) save();
+      if (ev.key === "Escape") normal();
+    };
+    row.replaceChildren(name, button("Save", "", save), button("Cancel", "plain", normal));
+    name.select();
+  };
+  const remove = () => {
+    const yes = button("Delete for good", "", async () => {
+      try {
+        await invoke("delete_thread", { id: t.id });
+        if (opened === t.id) closeThread();
+        drawThreads();
+      } catch (e) {
+        problem(e);
+      }
+    });
+    row.replaceChildren(el("div", "folder", `Delete "${t.title}"? The files in your folder stay.`), yes, button("Keep it", "plain", normal));
+    yes.focus();
+  };
+  normal();
+  return row;
+}
+
+async function exportThread(t) {
+  const name = t.title.replace(/[\\/:*?"<>|\n]+/g, " ").trim() || "Thread";
+  try {
+    const path = await saveAs({ title: "Export this thread", defaultPath: `${name}.md`, filters: [{ name: "Markdown", extensions: ["md"] }] });
+    if (path) await invoke("export_thread", { id: t.id, path });
+  } catch (e) {
+    problem(e);
+  }
+}
+
+/** Shows a saved thread at once, and makes it ready to go on with. */
+async function openSaved(id) {
+  if (thread && opened === id) return show("thread");
+  calm();
+  try {
+    const t = await invoke("read_thread", { id });
+    openThread(t.folder, false, t);
+  } catch (e) {
+    problem(e);
+  }
+}
+
+function drawSaved(t) {
+  for (const turn of t.turns) {
+    if (turn.user !== null) add(el("div", "bubble user", turn.user));
+    bubble = null;
+    for (const p of turn.parts) {
+      if (p.type === "decided") {
+        bubble = null;
+        add(el("div", "step", decided(p.allowed, p.what)));
+      } else hear(p);
+    }
+  }
+  bubble = null;
+}
+
+function closeThread() {
+  turn++;
+  thread = opened = null;
+  chat.replaceChildren();
+  $("to-chat").hidden = $("new").hidden = true;
 }
 
 /** The model menu next to the message box. */
@@ -344,25 +475,30 @@ $("model").onchange = () => {
 
 /* Threads */
 
-async function openThread(folder, keep = false) {
+/** `saved` is a thread from the list, to go on with. */
+async function openThread(folder, keep = false, saved = null) {
   const mine = ++turn;
   if (!model) return show("models");
   // Steps of the closed thread can no longer be answered or taken back.
   for (const n of chat.querySelectorAll(".ask, .undo")) n.remove();
   thread = { folder, tools: false };
   bubble = null;
-  if (!keep) chat.replaceChildren();
+  if (!keep) {
+    chat.replaceChildren();
+    opened = null;
+  }
+  if (saved) drawSaved(saved);
   $("title").textContent = $("to-chat").textContent = folder ? leaf(folder) : "Chat";
   $("where").textContent = folder ? `${folder} · On this computer only` : "On this computer only";
   $("text").placeholder = folder ? "Ask about the folder, or say what to change" : "Ask anything";
   show("thread");
   busy(true, `Getting ${nameOf(model)} ready`);
   $("stop").hidden = true;
-  let opened;
+  let got;
   try {
     if (!(await ready)) throw "The model did not start. Choose another one under Models.";
     if (mine !== turn) return;
-    opened = await invoke("open_thread", { folder, keep });
+    got = await invoke("open_thread", { folder, keep, id: saved?.id ?? null });
   } catch (e) {
     if (mine !== turn) return;
     busy(false);
@@ -371,13 +507,16 @@ async function openThread(folder, keep = false) {
     return;
   }
   if (mine !== turn) return;
-  thread.tools = opened.tools;
+  thread.tools = got.tools;
+  opened = got.id;
   if (keep) {
     add(el("p", "note", `Now using ${nameOf(model)}. ${model === APPLE ? "It remembers less, so it works from the latest part of this thread." : "The thread carries on from here."}`));
   }
-  if (folder && !opened.tools) chatOnly(folder);
-  const fresh = folder && opened.tools && opened.questions.length && !chat.querySelector(".user");
-  if (fresh) getting = introduce(mine, opened.questions);
+  if (got.missing) add(el("p", "note", "The folder of this thread is not there any more, so here Kothar can only chat."));
+  else if (folder && !got.tools) chatOnly(folder);
+  if (got.undo) offerUndo();
+  const fresh = folder && got.tools && got.questions.length && !chat.querySelector(".user");
+  if (fresh) getting = introduce(mine, got.questions);
   else busy(false);
   look().catch(() => {}); // For the list of recent folders.
 }
@@ -428,6 +567,7 @@ $("just-chat").onclick = () => openThread(null);
 $("to-home").onclick = $("new").onclick = () => show("home");
 $("to-chat").onclick = () => show("thread");
 $("to-models").onclick = () => show("models");
+$("to-threads").onclick = () => show("threads");
 
 function add(node) {
   chat.append(node);
@@ -460,6 +600,8 @@ function lines(before, after) {
   return pre;
 }
 
+const decided = (allowed, what) => allowed ? `Allowed: ${what}` : `Not allowed: ${what}. Kothar stopped. You can tell it what to do instead.`;
+
 function ask({ id, proposal }) {
   bubble = null;
   const card = add(el("section", "card ask"));
@@ -480,9 +622,7 @@ function ask({ id, proposal }) {
     for (const b of row.children) b.disabled = true;
     try {
       await invoke("answer", { id, allow });
-      card.replaceWith(el("div", "step", allow
-        ? `Allowed: ${tile.firstChild.textContent}`
-        : `Not allowed: ${tile.firstChild.textContent}. Kothar stopped. You can tell it what to do instead.`));
+      card.replaceWith(el("div", "step", decided(allow, tile.firstChild.textContent)));
       $("working").hidden = $("stop").hidden;
     } catch (e) {
       problem(e);
@@ -564,7 +704,8 @@ const did = {
   read_file: (a) => `Read ${short(a?.path)}`,
   search_files: (a) => `Searched for "${a?.text ?? a?.query ?? ""}"`,
 };
-listen("agent", ({ payload: e }) => {
+/** One thing that happened, from the model now or from a saved thread. */
+function hear(e) {
   if (e.type === "text") {
     if (bubble || e.text.trim()) write((said) => said + e.text);
   } else if (e.type === "replace") {
@@ -579,7 +720,8 @@ listen("agent", ({ payload: e }) => {
   } else if (e.type === "ask") {
     ask(e);
   }
-});
+}
+listen("agent", ({ payload }) => hear(payload));
 
 $("text").oninput = () => {
   $("text").style.height = "46px";
@@ -624,16 +766,28 @@ $("stop").onclick = () => invoke("stop").catch(problem);
 function offerUndo() {
   for (const old of chat.querySelectorAll(".undo")) old.remove();
   const card = add(el("div", "card undo"));
-  const b = button("Undo this turn", "tint", async () => {
+  const put = async (b, anyway) => {
     b.disabled = true;
     try {
-      await invoke("undo");
+      const done = await invoke("undo", { anyway });
+      if (done.type === "changed") return later(done.files);
       card.replaceWith(el("div", "step", "Undone. The files are as they were."));
     } catch (e) {
       b.disabled = false;
       problem(e);
     }
-  });
+  };
+  // Someone worked on the files after the turn. That work would be lost.
+  const later = (files) => {
+    const row = el("div", "row");
+    const b = button("Undo it anyway", "", () => put(b, true));
+    row.append(b, button("Keep the files", "no", () => card.remove()));
+    card.className = "card ask undo";
+    card.replaceChildren(el("h2", "", "These files were changed after that"), el("div", "tile", files.map(short).join(", ")),
+      el("p", "", "Undo would also remove the later changes."), row);
+    down();
+  };
+  const b = button("Undo the last turn", "tint", () => put(b, false));
   card.append(b);
 }
 

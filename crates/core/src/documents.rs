@@ -170,6 +170,13 @@ fn pdf(path: &Path, name: &str) -> Result<String> {
     if pages.iter().all(|p| p.trim().is_empty()) {
         bail!("{name} has only pictures of its pages, probably from a scanner. Kothar cannot read those yet");
     }
+    // The PDF reader mixes up the letters of these scripts. A model would make
+    // up a meaning for them, which is worse than no answer.
+    let letters = || pages.iter().flat_map(|p| p.chars()).filter(|c| c.is_alphabetic());
+    let from_right = letters().filter(|c| matches!(*c as u32, 0x590..=0x8ff | 0xfb1d..=0xfdff | 0xfe70..=0xfefc)).count();
+    if from_right * 4 > letters().count() {
+        bail!("{name} is in a right-to-left script such as Urdu, Arabic or Hebrew. Kothar cannot read those in a PDF yet, only in Word files");
+    }
     let mut out = String::new();
     for (i, page) in pages.iter().enumerate() {
         if pages.len() > 1 {
@@ -265,7 +272,7 @@ fn sheets(path: &Path) -> Result<String> {
         if rows.iter().flatten().all(String::is_empty) {
             continue;
         }
-        out += &format!("[Sheet {name}]\n{}\nRows:\n", check(&rows, range.height() > MAX_ROWS));
+        out += &format!("[Sheet {name}]\n{}\nRows:\n", check(&rows, range.start().map_or(0, |s| s.0 as usize), range.height() > MAX_ROWS));
         for r in rows {
             out += r.join(" | ").trim_end();
             out.push('\n');
@@ -309,13 +316,26 @@ pub fn table_check(path: &Path) -> Option<String> {
         }
         rows.push(r.iter().map(|c| String::from_utf8_lossy(c).trim().to_owned()).collect());
     }
-    (rows.len() > 1).then(|| check(&rows, more))
+    (rows.len() > 1).then(|| check(&rows, 0, more))
 }
 
 /// Counts what a small model cannot: rows, empty cells, sums and odd values.
-fn check(rows: &[Vec<String>], more: bool) -> String {
-    let (head, body) = rows.split_first().expect("a table has rows");
-    let mut out = format!("{} rows after the first, {} columns", body.len(), head.len());
+/// `above` is how many empty rows the file has before these.
+fn check(rows: &[Vec<String>], above: usize, more: bool) -> String {
+    // People put a title over a table. The headings are the first row that is
+    // about as full as the rows after it.
+    let full = |r: &Vec<String>| r.iter().filter(|c| !c.is_empty()).count();
+    let most = rows.iter().take(50).map(full).max().unwrap_or(0);
+    let top = rows.iter().position(|r| full(r) * 3 >= most * 2).unwrap_or(0);
+    let (head, body) = rows[top..].split_first().expect("a table has rows");
+    let mut out = String::new();
+    let title: Vec<_> = rows[..top].iter().flatten().filter(|c| !c.is_empty()).map(String::as_str).collect();
+    if !title.is_empty() {
+        out += &format!("Above the table: {}\n", title.join(" ").chars().take(200).collect::<String>());
+    }
+    // As a spreadsheet program counts them.
+    let number = above + top + 2;
+    out += &format!("{} rows under the headings, {} columns", body.len(), head.len());
     if more {
         out += &format!(". Only the first {} rows were checked", rows.len());
     }
@@ -326,7 +346,7 @@ fn check(rows: &[Vec<String>], more: bool) -> String {
     }
     for (i, name) in head.iter().enumerate().take(25) {
         let cells: Vec<(usize, &str)> =
-            body.iter().enumerate().map(|(n, r)| (n + 2, r.get(i).map_or("", String::as_str))).filter(|c| !c.1.is_empty()).collect();
+            body.iter().enumerate().map(|(n, r)| (n + number, r.get(i).map_or("", String::as_str))).filter(|c| !c.1.is_empty()).collect();
         let name: String = if name.is_empty() { format!("column {}", i + 1) } else { name.chars().take(40).collect() };
         out += &format!("\n- {name}: ");
         let numbers: Vec<(usize, f64)> = cells.iter().filter_map(|(n, c)| Some((*n, c.parse().ok()?))).collect();
@@ -366,8 +386,9 @@ fn check(rows: &[Vec<String>], more: bool) -> String {
             }
         }
         if cells.len() < body.len() {
-            let gap = body.iter().position(|r| r.get(i).is_none_or(String::is_empty)).unwrap_or(0) + 2;
-            out += &format!(", {} empty (first in row {gap})", body.len() - cells.len());
+            let gap = body.iter().position(|r| r.get(i).is_none_or(String::is_empty)).unwrap_or(0) + number;
+            let empty = body.len() - cells.len();
+            out += &if empty == 1 { format!(", 1 empty cell, in row {gap}") } else { format!(", {empty} empty cells, the first in row {gap}") };
         }
     }
     out
@@ -428,10 +449,20 @@ mod tests {
         std::fs::write(&p, s).unwrap();
         let c = table_check(&p).unwrap();
         for want in [
-            "21 rows after the first, 3 columns. 1 rows are exact copies", "day: dates from 2026-01-01 to 2026-01-20",
-            "shop: text, 2 different: No; 0 (11)", "numbers from 1 to 900, sum 1114", "unusual: 900 in row 8", "1 empty (first in row 10)",
+            "21 rows under the headings, 3 columns. 1 rows are exact copies", "day: dates from 2026-01-01 to 2026-01-20",
+            "shop: text, 2 different: No; 0 (11)", "numbers from 1 to 900, sum 1114", "unusual: 900 in row 8", "1 empty cell, in row 10",
         ] {
             assert!(c.contains(want), "{want} is missing in {c}");
         }
+    }
+
+    #[test]
+    fn finds_the_headings_under_a_title() {
+        let row = |cells: &[&str]| cells.iter().map(|c| c.to_string()).collect::<Vec<_>>();
+        let c = check(&[row(&["Expenses 2026", "", ""]), row(&["", "", ""]), row(&["day", "shop", "sum"]), row(&["Mon", "", "3"])], 1, false);
+        assert!(c.starts_with("Above the table: Expenses 2026\n1 rows under the headings"), "{c}");
+        assert!(c.contains("shop: empty") && c.contains("sum: numbers from 3 to 3"), "{c}");
+        let c = check(&[row(&["day", "shop"]), row(&["Mon", "a"]), row(&["Tue", ""])], 1, false);
+        assert!(c.contains("1 empty cell, in row 4"), "{c}");
     }
 }

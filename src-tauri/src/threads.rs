@@ -1,0 +1,234 @@
+//! Saved threads: one folder each, with the conversation as JSON and the
+//! copies for "Undo". They stay on this computer until the user deletes them.
+
+use anyhow::{bail, Context, Result};
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+#[derive(Clone, Default, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct Thread {
+    pub id: String,
+    pub title: String,
+    /// `None` for a plain chat.
+    pub folder: Option<PathBuf>,
+    /// The model used last.
+    pub model: String,
+    /// Seconds since 1970.
+    pub updated: u64,
+    pub turns: Vec<Turn>,
+}
+
+#[derive(Clone, Default, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct Turn {
+    /// `None` when Kothar began, to say what a folder is about.
+    pub user: Option<String>,
+    pub parts: Vec<Part>,
+}
+
+/// What the page showed, in order.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum Part {
+    Text { text: String },
+    Note { text: String },
+    /// Files the model looked at.
+    Tool { name: String, args: serde_json::Value },
+    /// A change or command the user decided on.
+    Decided { what: String, allowed: bool },
+}
+
+/// A thread in the list.
+#[derive(serde::Serialize)]
+pub struct Head {
+    id: String,
+    title: String,
+    folder: Option<PathBuf>,
+    updated: u64,
+    /// Where the search words are, if not in the title.
+    found: Option<String>,
+}
+
+pub fn now() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs())
+}
+
+impl Turn {
+    pub fn add_text(&mut self, more: &str) {
+        if let Some(Part::Text { text }) = self.parts.last_mut() {
+            text.push_str(more);
+        } else {
+            self.parts.push(Part::Text { text: more.into() });
+        }
+    }
+
+    /// The whole answer so far, in place of what was there.
+    pub fn replace_text(&mut self, new: String) {
+        self.parts.retain(|p| !matches!(p, Part::Text { .. }));
+        self.parts.push(Part::Text { text: new });
+    }
+
+    pub fn reply(&self) -> String {
+        let texts = self.parts.iter().filter_map(|p| if let Part::Text { text } = p { Some(text.trim()) } else { None });
+        texts.collect::<Vec<_>>().join("\n\n")
+    }
+}
+
+impl Thread {
+    pub fn new(folder: Option<PathBuf>) -> Self {
+        static LAST: std::sync::Mutex<u128> = std::sync::Mutex::new(0);
+        let mut last = LAST.lock().unwrap();
+        let time = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis());
+        *last = time.max(*last + 1);
+        Self { id: format!("t{last}"), folder, updated: now(), ..Default::default() }
+    }
+
+    /// Nothing worth keeping happens before the user writes something.
+    pub fn save(&mut self, all: &Path) -> Result<()> {
+        let Some(first) = self.turns.iter().find_map(|t| t.user.as_ref()) else { return Ok(()) };
+        if self.title.is_empty() {
+            self.title = title(first);
+        }
+        let dir = place(all, &self.id)?;
+        std::fs::create_dir_all(&dir)?;
+        // Next to it first, so a crash cannot leave half a file.
+        let new = dir.join("thread.json.new");
+        std::fs::write(&new, serde_json::to_vec(self)?)?;
+        Ok(std::fs::rename(new, dir.join("thread.json"))?)
+    }
+
+    pub fn as_markdown(&self) -> String {
+        let mut out = format!("# {}\n", self.title);
+        if let Some(f) = &self.folder {
+            out += &format!("\nFolder: {}\n", f.display());
+        }
+        for t in &self.turns {
+            if let Some(user) = &t.user {
+                out += &format!("\n## You\n\n{user}\n");
+            }
+            out += "\n## Kothar\n";
+            for p in &t.parts {
+                out += &match p {
+                    Part::Text { text } => format!("\n{}\n", text.trim()),
+                    Part::Note { text } => format!("\n_{text}_\n"),
+                    Part::Tool { .. } => String::new(),
+                    Part::Decided { what, allowed } => format!("\n_{}: {what}_\n", if *allowed { "You allowed" } else { "You did not allow" }),
+                };
+            }
+        }
+        out
+    }
+}
+
+/// The folder of one thread. The id comes from the page, so it is checked.
+pub fn place(all: &Path, id: &str) -> Result<PathBuf> {
+    if !id.starts_with('t') || !id[1..].bytes().all(|b| b.is_ascii_digit()) || id.len() < 2 {
+        bail!("Kothar does not know that thread.");
+    }
+    Ok(all.join(id))
+}
+
+pub fn read(all: &Path, id: &str) -> Result<Thread> {
+    let text = std::fs::read(place(all, id)?.join("thread.json")).context("That thread is no longer there.")?;
+    serde_json::from_slice(&text).context("That thread is damaged and cannot be opened.")
+}
+
+pub fn delete(all: &Path, id: &str) -> Result<()> {
+    let dir = place(all, id)?;
+    if dir.exists() {
+        std::fs::remove_dir_all(dir)?;
+    }
+    Ok(())
+}
+
+/// The threads that have all the words, the newest first.
+pub fn list(all: &Path, search: &str) -> Vec<Head> {
+    let words: Vec<String> = search.to_lowercase().split_whitespace().map(str::to_owned).collect();
+    let dirs = std::fs::read_dir(all).into_iter().flatten().flatten();
+    let threads = dirs.filter_map(|d| read(all, d.file_name().to_str()?).ok());
+    let mut found: Vec<Head> = threads.filter_map(|t| head(t, &words)).collect();
+    found.sort_by(|a, b| (b.updated, &b.id).cmp(&(a.updated, &a.id)));
+    found
+}
+
+fn head(t: Thread, words: &[String]) -> Option<Head> {
+    let mut found = None;
+    if !words.is_empty() {
+        let name = format!("{} {}", t.title, t.folder.as_ref().map_or(String::new(), |f| f.display().to_string())).to_lowercase();
+        let mut said = String::new();
+        for turn in &t.turns {
+            said += &format!("{}\n{}\n", turn.user.as_deref().unwrap_or(""), turn.reply());
+        }
+        let lower = said.to_lowercase();
+        if !words.iter().all(|w| name.contains(w) || lower.contains(w)) {
+            return None;
+        }
+        if let Some(w) = words.iter().find(|w| !name.contains(*w)) {
+            found = said.lines().find(|l| l.to_lowercase().contains(w)).map(|l| around(l, w));
+        }
+    }
+    Some(Head { id: t.id, title: t.title, folder: t.folder, updated: t.updated, found })
+}
+
+/// A part of a line with the word in it.
+fn around(line: &str, word: &str) -> String {
+    let at = line.to_lowercase().find(word).map_or(0, |i| line.to_lowercase()[..i].chars().count());
+    let start = at.saturating_sub(40);
+    let part: String = line.chars().skip(start).take(120).collect();
+    format!("{}{}", if start > 0 { "…" } else { "" }, part.trim())
+}
+
+fn title(text: &str) -> String {
+    let line = text.lines().find(|l| !l.trim().is_empty()).unwrap_or("Chat").trim();
+    if line.chars().count() <= 60 {
+        return line.into();
+    }
+    let cut: String = line.chars().take(60).collect();
+    format!("{}…", cut.rsplit_once(' ').map_or(cut.as_str(), |x| x.0))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn keeps_finds_and_deletes_threads() {
+        let dir = std::env::temp_dir().join(format!("kothar-threads-{}", std::process::id()));
+        let mut t = Thread::new(Some("/tmp/ledger".into()));
+        let mut turn = Turn::default();
+        turn.add_text("A ledger.");
+        t.turns.push(turn);
+        t.save(&dir).unwrap();
+        assert!(list(&dir, "").is_empty(), "nothing was asked yet");
+
+        let mut turn = Turn { user: Some("Which bill is due?\nPlease".into()), ..Default::default() };
+        turn.add_text("The one ");
+        turn.add_text("from Müller.");
+        turn.parts.push(Part::Decided { what: "a.txt".into(), allowed: true });
+        t.turns.push(turn);
+        t.save(&dir).unwrap();
+        let mut other = Thread::new(None);
+        assert_ne!(other.id, t.id);
+        other.turns.push(Turn { user: Some("Hello".into()), ..Default::default() });
+        other.updated += 5;
+        other.save(&dir).unwrap();
+
+        let titles = |s: &str| list(&dir, s).into_iter().map(|h| h.title).collect::<Vec<_>>();
+        assert_eq!(titles(""), ["Hello", "Which bill is due?"]);
+        assert_eq!(titles("müller LEDGER"), ["Which bill is due?"]);
+        assert_eq!(list(&dir, "müller")[0].found.as_deref(), Some("The one from Müller."));
+        assert!(titles("nothing").is_empty());
+        let back = read(&dir, &t.id).unwrap();
+        assert_eq!(back.turns[1].reply(), "The one from Müller.");
+        assert!(back.as_markdown().contains("## You\n\nWhich bill is due?") && back.as_markdown().contains("You allowed: a.txt"));
+
+        for bad in ["", "t", "../x", "t1/../..", "x12"] {
+            assert!(delete(&dir, bad).is_err() && read(&dir, bad).is_err(), "{bad}");
+        }
+        delete(&dir, &t.id).unwrap();
+        assert_eq!(titles(""), ["Hello"]);
+        std::fs::remove_dir_all(dir).unwrap();
+        assert!(title(&"word ".repeat(40)).chars().count() <= 61);
+    }
+}
