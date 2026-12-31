@@ -57,8 +57,9 @@ jobs:
         if: ${{ !cancelled() }}
         timeout-minutes: 14
         run: ./target/release/kothar-probe edit src-tauri/engines models $MODEL
+      # The Windows Server runner has no such sandbox. See the job below.
       - name: "Question 4: the sandbox holds"
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && matrix.name == 'Mac' }}
         run: ./target/release/kothar-probe sandbox
 
       - name: Build the installer
@@ -77,3 +78,22 @@ jobs:
             target/release/bundle/dmg/*.dmg
             target/release/bundle/nsis/*.exe
           retention-days: 14
+
+  # The sandbox needs Windows 11, which GitHub offers only on ARM.
+  windows-sandbox:
+    name: Windows 11 sandbox
+    runs-on: windows-11-arm
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+      - uses: Swatinem/rust-cache@v2
+      - name: Windows version
+        shell: pwsh
+        run: Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion' | Format-List ProductName, DisplayVersion, CurrentBuild, UBR
+      - name: Build
+        run: cargo build --release -p kothar-core --bin kothar-probe
+      - name: "Question 4: the sandbox holds"
+        run: ./target/release/kothar-probe sandbox
