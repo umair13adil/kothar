@@ -201,6 +201,7 @@ impl Agent {
                                   "params": { "sessionId": self.session } }))
     }
 
+    /// "Don't allow" also ends the turn, so the user can say what to do instead.
     pub fn answer(&self, id: u64, allow: bool) -> Result<()> {
         let Some(w) = self.shared.asks.lock().unwrap().remove(&id) else {
             bail!("this question is no longer open")
@@ -222,7 +223,12 @@ impl Agent {
                 return Err(e);
             }
         }
-        self.shared.permission(&w.rpc_id, allow)
+        self.shared.permission(&w.rpc_id, allow)?;
+        if !allow {
+            // Otherwise small models try the same change again in other ways.
+            self.cancel()?;
+        }
+        Ok(())
     }
 
     /// Files changed by approved edits this turn. Commands are not covered.

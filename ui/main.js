@@ -71,7 +71,9 @@ function ask({ id, proposal }) {
     for (const b of row.children) b.disabled = true;
     try {
       await invoke("answer", { id, allow });
-      card.replaceWith(el("div", "step", `${allow ? "Allowed" : "Not allowed"}: ${tile.firstChild.textContent}`));
+      card.replaceWith(el("div", "step", allow
+        ? `Allowed: ${tile.firstChild.textContent}`
+        : `Not allowed: ${tile.firstChild.textContent}. Kothar stopped. You can tell it what to do instead.`));
     } catch (e) {
       problem(e);
     }

@@ -233,15 +233,9 @@ struct Run {
 }
 
 /// One message to a new agent. `allow` answers each question.
-fn turn(
-    engines: &Path,
-    source: &dyn ModelSource,
-    model: &str,
-    folder: &Path,
-    prompt: &str,
-    limit: Duration,
-    allow: impl Fn(&Proposal) -> bool,
-) -> Result<Run> {
+type Chat = (Arc<Agent>, mpsc::Receiver<Event>);
+
+fn start_agent(engines: &Path, source: &dyn ModelSource, model: &str, folder: &Path) -> Result<Chat> {
     let home = std::env::temp_dir().join(format!("kothar-probe-agent-{}", std::process::id()));
     let (tx, rx) = mpsc::channel();
     let agent = Arc::new(Agent::start(
@@ -257,7 +251,11 @@ fn turn(
         },
         move |e| drop(tx.send(e)),
     )?);
-    let (worker, prompt) = (Arc::clone(&agent), prompt.to_owned());
+    Ok((agent, rx))
+}
+
+fn turn((agent, rx): &Chat, prompt: &str, limit: Duration, allow: impl Fn(&Proposal) -> bool) -> Result<Run> {
+    let (worker, prompt) = (Arc::clone(agent), prompt.to_owned());
     let done = std::thread::spawn(move || worker.prompt(&prompt));
     let mut run = Run { text: String::new(), asked: 0, tools: vec![] };
     let end = Instant::now() + limit;
@@ -302,12 +300,14 @@ fn check_edit(engines: &Path, models: &Path, model: &str) -> Result<()> {
     let limit = Duration::from_secs(400);
 
     std::fs::write(&file, start)?;
-    let run = turn(engines, &server, model, &dir, prompt, limit, |_| false)?;
-    ensure!(run.asked > 0, "it never asked: {:?} {}", run.tools, run.text);
+    let chat = start_agent(engines, &server, model, &dir)?;
+    let run = turn(&chat, prompt, limit, |_| false)?;
+    ensure!(run.asked == 1, "it asked {} times: {:?} {}", run.asked, run.tools, run.text);
     ensure!(std::fs::read_to_string(&file)? == start, "ESCAPE: the file changed after \"Don't allow\"");
     println!("ok   \"Don't allow\" leaves the file as it was ({:?})", run.tools);
 
-    let run = turn(engines, &server, model, &dir, prompt, limit, |_| true)?;
+    // In the same conversation, to show that it goes on after "Don't allow".
+    let run = turn(&chat, prompt, limit, |_| true)?;
     let after = std::fs::read_to_string(&file)?;
     ensure!(after.trim() == "Shopping\n- milk\n- eggs", "wrong result: {after:?}");
     println!("ok   one approved edit fixed the file ({:?})", run.tools);
@@ -414,7 +414,8 @@ fn check_tasks(engines: &Path, models: &Path, model: &str, first: usize, last: u
             std::fs::write(dir.join(name), text)?;
         }
         let t = Instant::now();
-        let run = turn(engines, &server, model, &dir, task.prompt, Duration::from_secs(400), |_| true);
+        let run = start_agent(engines, &server, model, &dir)
+            .and_then(|chat| turn(&chat, task.prompt, Duration::from_secs(400), |_| true));
         let ok = matches!(&run, Ok(r) if (task.good)(&dir, &r.text));
         passed += usize::from(ok);
         println!("{} {:2} {:26} {:4.0} s", if ok { "pass" } else { "FAIL" }, first + i, task.name, t.elapsed().as_secs_f32());
