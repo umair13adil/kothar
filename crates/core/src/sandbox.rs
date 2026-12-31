@@ -7,7 +7,7 @@
 use anyhow::{bail, Result};
 use mxc_sdk::v1::{
     self, ContainerRequest, FilesystemPolicy, NetworkAction, NetworkEgressPolicy,
-    NetworkIngressPolicy, NetworkPolicy, WaitResult,
+    NetworkIngressPolicy, NetworkPolicy, UiPolicy, WaitResult,
 };
 use std::path::{Path, PathBuf};
 
@@ -47,6 +47,9 @@ pub fn run(folder: &Path, command: &str, timeout_secs: u32) -> Result<Output> {
             ..Default::default()
         }),
         network: Some(no_network()),
+        // Off by default, and then most Windows programs cannot even start.
+        // The clipboard, other programs' windows and typing stay blocked.
+        ui: cfg!(windows).then(|| UiPolicy { disable: false, ..Default::default() }),
         timeout_ms: Some(timeout_secs * 1000),
         working_directory: Some(folder),
         environment: Some(env),
