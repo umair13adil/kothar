@@ -8,7 +8,8 @@ metadata:
   kothar-access: "read change commands"
   kothar-try: "Set up logs that agents can read in this project"
   kothar-tool: write_file
-  based-on: agent-readable-logs by rafaelvidaurre
+  kothar-makes: "scripts/logs.py|check .gitignore|logs/ AGENTS.md|scripts/logs.py"
+  based-on: agent-readable-logs by Rafael Vidaurre, see LICENSE
 ---
 Make the logs of this project easy to read a little at a time. If AGENTS.md already has "## Logs", only check that its commands still work and repair what does not.
 

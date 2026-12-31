@@ -53,6 +53,8 @@ struct Problem {
     says: String,
     /// The whole first line, and the lines of the app's own code under it.
     first: String,
+    /// The lines right before the first one, if they say something else.
+    before: Vec<String>,
     hits: Vec<Hit>,
 }
 
@@ -189,7 +191,9 @@ pub fn find(files: &[(String, PathBuf)]) -> Option<Found> {
                 if let Some(cut) = around_character(line) {
                     first += &format!("\n  the text goes wrong at: {cut}");
                 }
-                found.problems.push(Problem { says, first, hits: Vec::new() });
+                let before = lines[..n].iter().rev().filter(|l| l.trim().len() > 30 && problem_at(l).is_none() && !l.trim_start().starts_with("at ")).take(3).map(|l| short(l.trim(), 220)).collect::<Vec<_>>();
+                let before = before.into_iter().rev().collect();
+                found.problems.push(Problem { says, first, before, hits: Vec::new() });
                 found.problems.len() - 1
             });
             found.problems[i].hits.push(Hit { time, file: found.logs.len(), line: n + 1 });
@@ -201,7 +205,7 @@ pub fn find(files: &[(String, PathBuf)]) -> Option<Found> {
     for p in &mut found.problems {
         p.hits.sort_by(|a, b| a.time.cmp(&b.time));
     }
-    found.problems.sort_by_key(|p| usize::MAX - p.hits.len());
+    found.problems.sort_by_key(|p| (p.is_note(), usize::MAX - p.hits.len()));
     found.answered.sort();
     (!found.logs.is_empty() || found.too_large > 0).then_some(found)
 }
@@ -244,6 +248,12 @@ fn read(path: &Path, left: &mut u64) -> Option<String> {
 }
 
 impl Problem {
+    /// The program calls it severe, and names no error.
+    fn is_note(&self) -> bool {
+        let lower = self.first.to_lowercase();
+        lower.contains("severe") && !["exception", "error", "fail"].iter().any(|w| lower.contains(w))
+    }
+
     /// Moments, because the same fault is often written to more than one log.
     fn moments(&self) -> Vec<&Time> {
         let mut out: Vec<&Time> = Vec::new();
@@ -328,11 +338,14 @@ impl Found {
             if let Some(m) = MEANINGS.iter().find(|m| lower.contains(m.0)) {
                 out += &format!("- What it means: {}\n", m.1);
             }
-            if lower.contains("severe") && !lower.contains("exception") && !lower.contains("error") {
+            if p.is_note() {
                 out += "- What it means: Only a note that the program itself marked as severe. It names no error.\n";
             }
             if p.first.len() > p.says.len() + 60 {
                 out += &format!("- First one in full: {}\n", p.first);
+            }
+            if i < 3 && !p.is_note() && !p.before.is_empty() {
+                out += &format!("- Lines right before the first one: {}\n", p.before.join("\n    "));
             }
             if failing(p) {
                 out += &self.around(p);
@@ -416,6 +429,12 @@ pub fn asked(question: &str, others: &[String], before: bool) -> bool {
     // "More detail, please" is still about the same.
     let on = ["more", "detail", "details", "detailed", "explain", "explore", "why", "when", "report", "summary", "summarize", "list", "times", "again", "answer", "answers", "mean", "means", "fix", "solve", "solution", "often"];
     before && !file && (words.len() <= 3 || words.iter().any(|w| on.contains(w)))
+}
+
+/// The last answer was not enough.
+pub fn wants_more(question: &str) -> bool {
+    let lower = question.to_lowercase();
+    lower.split(|c: char| !c.is_alphanumeric()).any(|w| ["more", "detail", "details", "detailed", "deeper", "elaborate"].contains(&w))
 }
 
 #[cfg(test)]

@@ -151,10 +151,10 @@ impl Programs {
         let mut path = Vec::new();
         let venv = [".venv", "venv"].iter().map(|v| folder.join(v)).find(|v| v.join("pyvenv.cfg").is_file());
         path.extend(venv.as_ref().map(|v| v.join(bin)));
-        path.extend(std::env::var_os("PATH").iter().flat_map(std::env::split_paths));
+        let system = std::env::var_os("PATH").map(|p| std::env::split_paths(&p).collect::<Vec<_>>()).unwrap_or_default();
         let mut read = Vec::new();
         if cfg!(unix) {
-            path.extend(["/opt/homebrew/bin", "/usr/local/bin", "/usr/local/go/bin"].map(PathBuf::from));
+            path.extend(["/opt/homebrew/bin", "/usr/local/bin", "/usr/local/go/bin"].iter().map(PathBuf::from));
             // python.org puts it here.
             let framework = PathBuf::from("/Library/Frameworks/Python.framework/Versions/Current");
             if framework.is_dir() {
@@ -172,6 +172,13 @@ impl Programs {
                     read.push(all);
                 }
             }
+            // After the others: Apple's python3 is only a stand-in that starts
+            // the one of Xcode, and the sandbox stops that.
+            path.extend(system.iter().cloned());
+            let xcode = PathBuf::from("/Applications/Xcode.app/Contents/Developer");
+            if xcode.is_dir() {
+                read.push(xcode);
+            }
             // Models write "python", and a Mac has only "python3".
             let has = |name: &str| path.iter().map(|d| d.join(name)).find(|p| p.is_file());
             if let (None, Some(three)) = (has("python"), has("python3")) {
@@ -181,6 +188,7 @@ impl Programs {
                 }
             }
         }
+        path.extend(system);
         let mut seen = std::collections::HashSet::new();
         path.retain(|p| p.is_dir() && seen.insert(p.clone()));
         Self { path, read, venv }

@@ -8,7 +8,7 @@
 read   prints the newest lines that fit, at most 200, and never a whole log.
 check  tests that each line is one event in the agreed shape. Exits with 1 if not.
 run    runs a command, writes its output to logs/NAME.log in that shape, keeps
-       its exit code, and ends with what failed, why, and what to do next.
+       its exit code, hides what looks like a password, and ends with what failed, why, and what to do next.
 
 One event is one line of JSON, with no objects or lists in it:
   {"ts": "2026-01-31T09:12:01Z", "level": "info", "msg": "order saved", "service": "api", "trace_id": "..."}
@@ -24,6 +24,7 @@ SECRET = re.compile(r"(^|[_.])(password|passwd|secret|token|api_?key|authorizati
 TIME = re.compile(r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(\.\d+)?(Z|[+-]\d\d:\d\d)$")
 BAD = re.compile(r"\b(\w*error|\w*exception|failed|failure|fatal|traceback|panic)\b", re.I)
 FINE = re.compile(r"\b(0|no) (errors?|failed|failures?)\b", re.I)
+HIDE = re.compile(r"((?:password|passwd|secret|token|api_?key|authorization|cookie|private_?key)[\"']?\s*[=:]\s*(?:bearer\s+)?[\"']?)([^\s\"',;&]+)", re.I)
 MOST = 200
 WIDE = 600
 
@@ -129,7 +130,7 @@ def run(name, command):
             for line in child.stdout:
                 sys.stdout.write(line)
                 sys.stdout.flush()
-                line = line.rstrip()
+                line = HIDE.sub(r"\1[redacted]", line.rstrip())
                 if line:
                     bad = BAD.search(line) and not FINE.search(line)
                     last_bad = line if bad else last_bad

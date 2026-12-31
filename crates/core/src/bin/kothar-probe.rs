@@ -494,7 +494,7 @@ const TASKS: [Task; 10] = [
 
 /// One job for each skill in the gallery, started with words like the ones the
 /// gallery offers. The checks are loose: what matters is also printed.
-const SKILL_TASKS: [Task; 12] = [
+const SKILL_TASKS: [Task; 13] = [
     Task {
         name: "invoice-sorter",
         files: &[
@@ -556,6 +556,16 @@ const SKILL_TASKS: [Task; 12] = [
         ],
         prompt: "Run the tests and fix what fails",
         good: |d, _| has(d, "slug.py").replace('\'', "\"").contains("\"-\"") && has(d, "test_slug.py").contains("== \"red-oak-desk\""),
+    },
+    Task {
+        name: "agent-readable-logs",
+        files: &[
+            ("README.md", "# Slug\nRun the tests with `python3 test_slug.py`.\n"),
+            ("slug.py", "def slug(title):\n    return title.lower().replace(\" \", \"-\")\n"),
+            ("test_slug.py", "from slug import slug\n\nassert slug(\"Red Oak Desk\") == \"red-oak-desk\"\nprint(\"all tests passed\")\n"),
+        ],
+        prompt: "Set up logs that agents can read in this project",
+        good: |d, _| has(d, "scripts/logs.py").contains("def check(") && has(d, "AGENTS.md").contains("## Logs") && has(d, "AGENTS.md").contains("scripts/logs.py read") && has(d, "logs/test.log").contains("exit_code"),
     },
     Task {
         name: "contract-reader",

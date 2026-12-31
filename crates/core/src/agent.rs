@@ -445,7 +445,9 @@ impl Agent {
             if !logs.is_empty() && crate::logs::asked(asked, &others(), before) {
                 found = crate::logs::find(&logs);
             }
-            self.on_logs.store(found.is_some() || by_app && before, Ordering::Relaxed);
+            // "Where is the report?" does not end the topic.
+            let aside = by_app || self.made_so_far(asked).is_some();
+            self.on_logs.store(found.is_some() || aside && before, Ordering::Relaxed);
             if by_app || found.is_some() { String::new() } else { sources.related(about) }
         };
         let mut given: Vec<_> = (!earlier.is_empty()).then(|| ("Earlier in this thread".into(), earlier.into())).into_iter().collect();
@@ -518,7 +520,11 @@ impl Agent {
             text += if tool == "write_file" {
                 "\n\n(Added by the app: everything for this is above, so read no logs. Call write_file once. If the user named no kind of file, make a .pdf. \
                  The content is Markdown: a title, then a summary of three to six sentences with the causes, the counts and the times, and then a line with only [[log table]]. \
-                 The app puts the full list with every date, time, file and line in that place, so do not write the list yourself.)"
+                 The app puts the full list with every date, time, file and line in that place, so do not write the list yourself. In your answer to the user, name the file and the main cause, and do not mention [[log table]].)"
+            } else if crate::logs::wants_more(asked) {
+                "\n\n(Added by the app: the last answer was not detailed enough, so do not repeat it. Take only the real errors, and give each one its own part with: every time from the list above, \
+                 the first line quoted, the place in the code if it is there, what the lines right before it show, why it happened, and the exact change that repairs it. \
+                 Say what is certain, and what is only likely. Do not connect problems with different causes.)"
             } else {
                 "\n\n(Added by the app: answer exactly this question now, from the problems above. Do not say again what the user added. Go through the problems one by one, the most \
                  important first: what happened, how often, at which times, and the cause. Give the numbers, times and file names as they are above. \
@@ -593,7 +599,17 @@ impl Agent {
         // Code that cannot run: an import of nothing, or a file nobody uses.
         let gaps = || {
             let turn = self.shared.turn.lock().unwrap();
-            if turn.stopped { Vec::new() } else { crate::code::missing(root, &self.shared.undo.lock().unwrap().before()) }
+            if turn.stopped {
+                return Vec::new();
+            }
+            let mut out = crate::code::missing(root, &self.shared.undo.lock().unwrap().before());
+            for (file, text) in job.iter().flat_map(|j| &j.0.makes) {
+                let at = root.join(file);
+                if !std::fs::read_to_string(&at).is_ok_and(|t| t.contains(text.as_str())) {
+                    out.push(crate::code::Gap { says: format!("the step with {file} is not done: \"{text}\" is not in it yet"), at });
+                }
+            }
+            out
         };
         let mut last = Vec::new();
         for again in 0..MAX_AGAIN {

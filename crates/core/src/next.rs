@@ -42,6 +42,10 @@ pub fn help(question: &str, answer: &str, past: Past) -> bool {
     if answer.chars().count() < 160 || answer.ends_with('?') {
         return false;
     }
+    // After a change the best next step is to look at it.
+    if crate::project::asks_for_a_change(question) {
+        return false;
+    }
     let open = words.iter().any(|w| OPEN.contains(w)) || answer.chars().count() > 1_200;
     let Some(since) = past.since else { return open };
     // Someone who used one likes to go on this way. Someone who did not sees fewer.
@@ -58,8 +62,7 @@ pub fn ask(at: &Endpoint, model: &str, question: &str, answer: &str, asked: &[St
         "A user asked an assistant this:\n{}\n\nThe assistant answered:\n{}\n\n{can}\n\n\
          Write two or three short messages that this user would most likely send next, in the words of the user, to the assistant. \
          Each one goes one step further than the answer: a gap in it, the cause, what to do about it, or something useful to make from it. \
-         Name the thing it is about, so that it can be understood alone. At most 10 words each. Do not repeat what was asked or answered. \
-         If nothing would help, give an empty list.",
+         Name the thing it is about, so that it can be understood alone. At most 10 words each. Do not repeat what was asked or answered.",
         cut(question, 600),
         cut(answer, 3_500)
     );
@@ -68,28 +71,30 @@ pub fn ask(at: &Endpoint, model: &str, question: &str, answer: &str, asked: &[St
         .post(format!("{}/chat/completions", at.base_url))
         .header("Authorization", format!("Bearer {}", at.key))
         .send_json(json!({
-            "model": model, "temperature": 0.4, "max_tokens": 160,
+            "model": model, "temperature": 0.4, "max_tokens": 200,
             "messages": [{ "role": "user", "content": text }],
-            "response_format": { "type": "json_schema", "json_schema": { "name": "next", "strict": true, "schema": { "type": "array", "maxItems": MOST, "items": { "type": "string" } } } },
+            "response_format": { "type": "json_schema", "json_schema": { "name": "next", "strict": true, "schema": { "type": "array", "minItems": 2, "maxItems": MOST, "items": { "type": "string" } } } },
         }))?;
     let got: Value = got.body_mut().read_json()?;
     let list = got["choices"][0]["message"]["content"].as_str().context("no answer")?;
-    Ok(clean(serde_json::from_str(list)?, asked))
+    Ok(clean(serde_json::from_str(list)?, asked, &format!("{question} {answer}")))
 }
 
 /// Leaves out what is too long for a button, twice there, or asked before.
-fn clean(list: Vec<String>, asked: &[String]) -> Vec<String> {
+fn clean(list: Vec<String>, asked: &[String], chat: &str) -> Vec<String> {
     let same = |a: &str, b: &str| {
         let (a, b) = (crate::project::stems(a), crate::project::stems(b));
         !a.is_empty() && a.iter().filter(|w| b.contains(w)).count() * 5 >= a.len().max(b.len()) * 4
     };
+    // Small models at times slip into another language for a word.
+    let strange = |t: &str| t.chars().any(|c| c.is_alphabetic() && c > '\u{24f}' && !chat.contains(c));
     let mut out: Vec<String> = Vec::new();
     for t in list {
         let t = t.split_whitespace().collect::<Vec<_>>().join(" ");
         let t = t.trim_matches(['"', '-', '*', ' ']).to_owned();
         let short = (8..=LONG).contains(&t.chars().count());
         // A ":" at the end would wait for more words.
-        if short && !t.ends_with(':') && !out.iter().chain(asked).any(|o| same(&t, o)) {
+        if short && !strange(&t) && !t.ends_with(':') && !out.iter().chain(asked).any(|o| same(&t, o)) {
             out.push(t);
         }
     }
@@ -116,8 +121,8 @@ mod tests {
 
     #[test]
     fn shows_nothing_twice() {
-        let list = ["What is the root cause?", " \"How can I fix the broken JSON?\" ", "How do I fix the broken JSON?", "Next:", "x"].map(str::to_owned).to_vec();
-        assert_eq!(clean(list, &["But what is the root cause?????".into()]), ["How can I fix the broken JSON?"]);
-        assert!(clean(vec!["a ".repeat(80)], &[]).is_empty());
+        let list = ["What is the root cause?", " \"How can I fix the broken JSON?\" ", "How do I fix the broken JSON?", "Next:", "x", "What does 错误 mean here?"].map(str::to_owned).to_vec();
+        assert_eq!(clean(list, &["But what is the root cause?????".into()], ""), ["How can I fix the broken JSON?"]);
+        assert!(clean(vec!["a ".repeat(80)], &[], "").is_empty());
     }
 }

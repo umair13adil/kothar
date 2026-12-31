@@ -70,6 +70,9 @@ pub struct Skill {
     /// The job is to compare two files, and Kothar can find the lines that differ.
     #[serde(skip)]
     pub compares: bool,
+    /// Files that are there when the job is done, and a text in each.
+    #[serde(skip)]
+    pub makes: Vec<(String, String)>,
     /// The user added it from a folder or link. Nobody reviewed it.
     pub own: bool,
     /// The user wrote it in Kothar.
@@ -251,6 +254,7 @@ fn parse(text: &str, own: bool) -> Result<Skill> {
         tool: if own { String::new() } else { get("kothar-tool") },
         reads: !own && !get("kothar-reads").is_empty(),
         compares: !own && get("kothar-reads") == "two files",
+        makes: if own { Vec::new() } else { get("kothar-makes").split_whitespace().filter_map(|m| m.split_once('|')).map(|(f, t)| (f.into(), t.into())).collect() },
         own,
         mine: false,
         icon: get("kothar-icon").parse().ok(),
@@ -383,7 +387,10 @@ pub fn from_file(path: &Path) -> Result<Draft> {
 /// Keeps a skill the user wrote, as a SKILL.md like any other. Returns its id.
 pub fn save(own: &Path, d: &Draft) -> Result<String> {
     let line = |t: &str| t.split_whitespace().collect::<Vec<_>>().join(" ");
-    let (name, text) = (line(&d.name), d.text.trim());
+    // A whole SKILL.md in the field: its head is not for the model.
+    let whole = d.text.trim().replace("\r\n", "\n");
+    let head = whole.strip_prefix("---\n").and_then(|t| t.split_once("\n---\n")).filter(|t| t.0.lines().any(|l| l.starts_with("name:")));
+    let (name, text) = (line(&d.name), head.map_or(whole.as_str(), |h| h.1).trim());
     ensure!(!name.is_empty(), "Give the skill a name.");
     ensure!(name.chars().count() <= 60, "The name is too long. 60 letters is the most.");
     ensure!(!text.is_empty(), "Write what the skill should do, or choose an .md file.");
