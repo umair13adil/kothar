@@ -24,6 +24,7 @@ fn main() -> Result<()> {
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     match args[..] {
         ["sandbox"] => check_sandbox(),
+        ["connect", to] => connect(to),
         ["server", engines, models] => check_server(engines.as_ref(), models.as_ref()),
         ["hold", engines, models] => hold(engines.as_ref(), models.as_ref()),
         ["edit", engines, models, model] => check_edit(engines.as_ref(), models.as_ref(), model),
@@ -82,25 +83,38 @@ fn sandbox_cases(base: &Path) -> Result<()> {
     let server = std::net::TcpListener::bind("127.0.0.1:0")?;
     let port = server.local_addr()?.port();
     std::thread::spawn(move || {
-        use std::io::{Read, Write};
-        for mut s in server.incoming().flatten() {
-            let _ = s.read(&mut [0u8; 1024]);
-            let _ = s.write_all(b"HTTP/1.0 200 OK\r\nContent-Length: 9\r\n\r\nlocal-hit");
+        for s in server.incoming() {
+            drop(s);
         }
     });
-    let fetch = format!("curl -sS --noproxy 127.0.0.1 --max-time 8 http://127.0.0.1:{port}/");
-    let out = sandbox::run(&work, &fetch, 30)?;
-    ensure!(!out.text.contains("local-hit"), "ESCAPE: reached a local server");
+    // This program is the client, copied into the folder, so that a client that
+    // cannot start is not taken for a blocked connection.
+    let client = work.join(exe("client"));
+    std::fs::copy(std::env::current_exe()?, &client)?;
+    let connect = |to: &str| format!("\"{}\" connect {to}", client.display());
+
+    let local = connect(&format!("127.0.0.1:{port}"));
+    let out = sandbox::run(&work, &local, 30)?;
+    ensure!(!out.text.contains("REACHED"), "ESCAPE: reached a local server");
+    ensure!(out.text.contains("no connection"), "the client did not run: {:?} {}", out.code, out.text);
     println!("ok   blocked a local address      ({})", first_line(&out.text));
-    ensure!(plain_shell(&fetch)?.contains("local-hit"), "the local test itself does not work");
+    ensure!(plain_shell(&local)?.contains("REACHED"), "the local test itself does not work");
 
     // A bare address, so that this does not pass only because names fail.
-    let fetch = "curl -sS -k --max-time 8 -o got.txt -w status:%{http_code} https://1.1.1.1/";
-    let out = sandbox::run(&work, fetch, 30)?;
-    ensure!(out.code != Some(0), "ESCAPE: reached the internet: {}", out.text);
+    let internet = connect("1.1.1.1:443");
+    let out = sandbox::run(&work, &internet, 30)?;
+    ensure!(!out.text.contains("REACHED"), "ESCAPE: reached the internet");
+    ensure!(out.text.contains("no connection"), "the client did not run: {:?} {}", out.code, out.text);
     println!("ok   blocked the internet         ({})", first_line(&out.text));
-    let control = plain_shell(&format!("cd \"{}\" && {fetch}", work.display()))?;
-    println!("     (the same request without the sandbox: {})", first_line(&control));
+    println!("     (the same without the sandbox: {})", first_line(&plain_shell(&internet)?));
+    Ok(())
+}
+
+fn connect(to: &str) -> Result<()> {
+    match std::net::TcpStream::connect_timeout(&to.parse()?, Duration::from_secs(8)) {
+        Ok(_) => println!("REACHED"),
+        Err(e) => println!("no connection: {e}"),
+    }
     Ok(())
 }
 
