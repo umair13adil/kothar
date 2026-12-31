@@ -82,7 +82,7 @@ With a local model, your chats and files stay on your computer. If you bring an 
 ## Where we are
 
 - [x] A local model edited a real file through an agent, with every step approved first (early test, on Linux)
-- [ ] The same thing, safely contained, in a bare app on Mac and Windows
+- [x] The same thing, safely contained, in a bare app on Mac and Windows
 - [ ] Chat alpha: threads, several models, hardware check, memory
 - [ ] Agent beta: approvals, undo, and the 1-tap skill gallery
 - [ ] Version 1.0: bring your own agent, automatic updates, full guides
