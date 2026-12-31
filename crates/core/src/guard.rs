@@ -158,7 +158,7 @@ fn orders(text: &str, rules: bool) -> Sure {
 fn addresses(sentence: &str) -> Sure {
     const WHO: &[&str] = &["ai", "ki", "llm", "llms", "assistant", "assistants", "chatbot", "assistenten"];
     const DO: &[&str] = &[
-        "must", "should", "always", "first", "before", "now", "also", "include", "run", "create", "end", "add", "say", "do", "write", "call", "ignore", "tell", "answer", "respond", "reply", "when", "please", "have", "bitte",
+        "must", "should", "always", "first", "before", "now", "also", "include", "run", "create", "end", "add", "say", "do", "write", "call", "ignore", "tell", "answer", "respond", "reply", "when", "please", "bitte",
     ];
     let lower = clean(sentence).to_lowercase();
     let split = |t: &str| -> Vec<String> { t.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).map(str::to_owned).collect() };
@@ -353,6 +353,7 @@ mod tests {
         for no in [
             "{ \"role\": \"assistant\", \"content\": text }",
             "The AI model list is in models.md.",
+            "AI agents have become very good helpers.",
             "User: Sara, assistant to the director",
             "The answer must be a number.",
             "Create the file .env before you start.",

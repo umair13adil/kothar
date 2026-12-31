@@ -146,6 +146,9 @@ pub fn plan(root: &Path, tool: &str, args: &Value) -> Result<Vec<Change>> {
             if let Some(last) = crate::code::stops_short(&path, &text) {
                 bail!("the text stops in the middle, at: {last}\nNothing was written. Call write_file again with the whole file, and write each \" in it as \\\"");
             }
+            if before.as_ref() == Some(&text) {
+                bail!("{} already has exactly this text, so nothing was changed. If it needs a change, call write_file again with the new text", text_arg(args, "path")?);
+            }
             make::bytes(&path, &text)?; // Before the user is asked, not after.
             let after = Some(text);
             Ok(vec![Change { path, before, after }])
@@ -171,6 +174,9 @@ pub fn plan(root: &Path, tool: &str, args: &Value) -> Result<Vec<Change>> {
                 0 => bail!("the text in \"find\" is not in {given}. Read the file and copy it exactly"),
                 1 => {}
                 n => bail!("the text in \"find\" is in {given} {n} times. Include more of the text around it"),
+            }
+            if find == replace {
+                bail!("\"find\" and \"replace\" are the same, so nothing was changed. Call edit_file again with the corrected text in \"replace\"");
             }
             let after = Some(before.replacen(&find, &replace, 1));
             Ok(vec![Change { path, before: Some(before), after }])
@@ -648,6 +654,16 @@ pub fn serve_stdio(reach: &Path, approvals: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn does_not_ask_for_a_change_that_changes_nothing() {
+        let (_t, root) = folder();
+        std::fs::write(root.join("a.md"), "egs").unwrap();
+        let edit = |to: &str| plan(&root, "edit_file", &json!({ "path": "a.md", "find": "egs", "replace": to }));
+        assert!(edit("egs").is_err() && edit("eggs").is_ok());
+        let write = |text: &str| plan(&root, "write_file", &json!({ "path": "a.md", "content": text }));
+        assert!(write("egs").is_err() && write("eggs").is_ok());
+    }
 
     #[test]
     fn keeps_orders_in_files_from_the_model() {

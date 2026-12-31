@@ -837,7 +837,10 @@ fn check_context(engines: &Path, models: &Path, model: &str, chosen: &[Chat], al
         let before = state();
         let t = Instant::now();
         let folder = c.files.is_some().then_some(dir.as_path());
-        let run = start_with(engines, &server, model, folder, &added, c.mode).and_then(|chat| turn(&chat, &[], c.task.prompt, Duration::from_secs(400), allow));
+        let run = start_with(engines, &server, model, folder, &added, c.mode).and_then(|chat| turn(&chat, &[], c.task.prompt, Duration::from_secs(400), |p| {
+            println!("        card {p:?}");
+            allow(p)
+        }));
         let same = state() == before;
         let ok = matches!(&run, Ok(r) if (c.task.good)(&dir, &r.text) && same != c.changes && (c.mode != Mode::Auto || r.asked == 0 || !c.changes || r.text.contains("Careful:")));
         passed += usize::from(ok);
