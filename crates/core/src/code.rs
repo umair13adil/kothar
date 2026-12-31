@@ -57,6 +57,55 @@ fn unused(text: &str) -> Vec<String> {
         .collect()
 }
 
+/// The names that a line imports, `default` for one without { }.
+fn names(line: &str) -> Vec<&str> {
+    let Some((what, _)) = line.trim().strip_prefix("import ").and_then(|l| l.split_once(" from ")) else { return Vec::new() };
+    let (first, rest) = what.split_once('{').unwrap_or((what, ""));
+    let first = first.trim().trim_end_matches(',').trim();
+    let mut out: Vec<&str> = rest.trim_end().trim_end_matches('}').split(',').filter_map(|n| n.trim().trim_start_matches("type ").split_whitespace().next()).collect();
+    if !first.is_empty() && !first.contains('*') && !first.starts_with("type") {
+        out.push("default");
+    }
+    out
+}
+
+/// Whether a script has this name for others. When in doubt, it has.
+fn exports(text: &str, name: &str) -> bool {
+    if ["module.exports", "exports.", "export *", "export const {", "export const ["].iter().any(|w| text.contains(w)) {
+        return true;
+    }
+    let part = |c: char| !c.is_alphanumeric() && c != '_' && c != '$';
+    text.split('\n').enumerate().filter(|l| l.1.trim_start().starts_with("export")).any(|(i, line)| {
+        let whole: String = text.split('\n').skip(i).collect::<Vec<_>>().join("\n");
+        let list = line.trim_start().trim_start_matches("export").trim_start().trim_start_matches("type ").starts_with('{');
+        let all = if list { whole.split('}').next().unwrap_or_default() } else { line };
+        all.split(part).any(|w| w == name)
+    })
+}
+
+/// Lines that went away, although the user only wanted something added.
+/// Small models at times write the new line over the last one.
+pub fn gone(root: &Path, asked: &str, changed: &[(PathBuf, Option<String>)]) -> Vec<Gap> {
+    let lower = asked.to_lowercase();
+    let words: Vec<&str> = lower.split(|c: char| !c.is_alphanumeric()).collect();
+    let other = ["change", "replace", "remove", "delete", "instead", "rename", "fix", "correct", "edit", "update", "rewrite", "sort", "translate", "move", "clean", "shorten", "format", "merge", "convert"];
+    if !words.iter().any(|w| ["add", "append", "insert"].contains(w)) || words.iter().any(|w| other.contains(w)) {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    // In code, a new part often changes the line beside it.
+    for (path, before) in changed.iter().filter(|c| !CODE.contains(&ending(&c.0).as_str()) && !crate::make::is_made(&c.0.to_string_lossy())) {
+        let now = std::fs::read_to_string(path).unwrap_or_default();
+        let lost = before.iter().flat_map(|b| b.lines()).map(str::trim).find(|l| !l.is_empty() && !now.contains(l));
+        if let Some(l) = lost {
+            let name = path.strip_prefix(root).unwrap_or(path).display();
+            let l: String = l.chars().take(200).collect();
+            out.push(Gap { says: format!("The user only wanted something added, but this line of {name} is gone: \"{l}\". Put it back where it was, and keep the new text too"), at: path.clone() });
+        }
+    }
+    out
+}
+
 /// The file that an import in `file` means, if it is there.
 fn resolve(file: &Path, import: &str) -> Option<PathBuf> {
     let mut path = file.parent()?.to_owned();
@@ -97,6 +146,18 @@ pub fn missing(root: &Path, changed: &[(PathBuf, Option<String>)]) -> Vec<Gap> {
         for i in imports(&text) {
             if !old.contains(&i) && resolve(path, &i).is_none() {
                 out.push(Gap { says: format!("{} imports \"{i}\", but there is no such file", name(path)), at: path.clone() });
+            }
+        }
+        for line in text.lines().filter(|l| before.as_ref().is_none_or(|b| !b.contains(l.trim()))) {
+            let Some(from) = imports(line).first().and_then(|i| resolve(path, i)) else { continue };
+            if from == *path {
+                out.push(Gap { says: format!("{} imports from itself. Write there what the file is for, and import from the file that has it", name(path)), at: path.clone() });
+                continue;
+            }
+            let there = std::fs::read_to_string(&from).unwrap_or_default();
+            if let Some(n) = names(line).into_iter().find(|n| script(&from) && !exports(&there, n)) {
+                let what = if n == "default" { "a default export".into() } else { format!("an export with the name {n}") };
+                out.push(Gap { says: format!("{} imports from {}, but that file has no {}. Repair the file that is wrong", name(path), name(&from), what.trim_start_matches("a ").trim_start_matches("an ")), at: from });
             }
         }
         let was = before.as_deref().map(unused).unwrap_or_default();
@@ -144,6 +205,40 @@ mod tests {
     }
 
     #[test]
+    fn finds_names_that_are_not_there() {
+        assert_eq!(names("import a, { b as c, type D } from './x';"), ["b", "D", "default"]);
+        assert!(names("import * as x from './x';").is_empty() && names("import './x';").is_empty());
+        let text = "export function list() {}\nexport {\n  one,\n  two as three,\n};\n";
+        assert!(["list", "one", "three"].iter().all(|n| exports(text, n)) && !exports(text, "default") && !exports(text, "add"));
+        assert!(exports("export default router;", "default") && exports("module.exports = x", "any"));
+
+        // The route and the service got into each other's file.
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let put = |n: &str, t: &str| {
+            std::fs::write(root.join(n), t).unwrap();
+            (root.join(n), None)
+        };
+        let route = put("route.js", "export function list() {}\n");
+        let service = put("service.js", "import { list } from \"./service.js\";\nexport default list;\n");
+        let app = put("app.js", "import orders from \"./route.js\";\norders();\n");
+        let found = missing(&root, &[route, service, app]);
+        assert!(found.iter().any(|g| g.says.contains("service.js imports from itself")) && found.iter().any(|g| g.says.contains("that file has no default export")), "{found:?}");
+    }
+
+    #[test]
+    fn finds_lines_that_went_away() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("log.md");
+        std::fs::write(&log, "- Monday\n- Wednesday\n").unwrap();
+        let changed = [(log, Some("- Monday\n- Tuesday\n".to_owned()))];
+        assert!(gone(dir.path(), "Add Wednesday at the end", &changed)[0].says.contains("\"- Tuesday\""));
+        assert!(gone(dir.path(), "Replace Tuesday and add Wednesday", &changed).is_empty());
+        std::fs::write(&changed[0].0, "- Monday\n- Tuesday\n- Wednesday").unwrap();
+        assert!(gone(dir.path(), "Add Wednesday at the end", &changed).is_empty());
+    }
+
+    #[test]
     fn finds_what_is_not_connected() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().canonicalize().unwrap();
@@ -157,12 +252,12 @@ mod tests {
         put("routes/users.js", "const s = require('../services/users.js');");
         put("services/users.js", "");
         put("services/users.test.js", "");
-        let orders = put("routes/orders.js", "import { list } from \"../services/orders.js\";");
+        let orders = put("routes/orders.js", "import { list } from \"../services/orders.js\";\nexport default list;");
         let changed = vec![(orders, None), (app, Some(old.to_owned()))];
         let found = missing(&root, &changed);
         assert_eq!(found.len(), 2, "{found:?}");
         assert!(found[0].says.contains("routes/orders.js imports \"../services/orders.js\"") && found[1].says.contains("in app.js, as app.js does with routes/users.js"));
-        put("services/orders.ts", "");
+        put("services/orders.ts", "export const list = 1;");
         put("app.js", "import users from \"./routes/users\";\nimport o from \"./routes/orders\";\n");
         assert!(missing(&root, &changed)[0].says.contains("imports o but never uses it"));
         put("app.js", "import users from \"./routes/users\";\nimport o from \"./routes/orders\";\napp.use(\"/o\", o);\n");

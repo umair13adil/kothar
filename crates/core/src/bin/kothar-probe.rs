@@ -515,7 +515,7 @@ const SKILL_TASKS: [Task; 13] = [
         prompt: "Turn the notes into decisions and next steps",
         good: |d, said| {
             let s = said.to_lowercase();
-            has(d, "call.txt").starts_with("ana: launch") && ["decisions", "next steps", "open questions", "12 may", "sam", "printer", "permit", "price list", "nobody named"].iter().all(|w| s.contains(w))
+            has(d, "call.txt").starts_with("ana: launch") && (s.contains("12 may") || s.contains("may 12")) && ["decisions", "next steps", "open questions", "sam", "printer", "permit", "price list", "nobody named"].iter().all(|w| s.contains(w))
         },
     },
     Task {

@@ -609,7 +609,9 @@ impl Agent {
             if turn.stopped {
                 return Vec::new();
             }
-            let mut out = crate::code::missing(root, &self.shared.undo.lock().unwrap().before());
+            let changed = self.shared.undo.lock().unwrap().before();
+            let mut out = crate::code::gone(root, asked, &changed);
+            out.extend(crate::code::missing(root, &changed));
             for (file, text) in job.iter().flat_map(|j| &j.0.makes) {
                 let at = root.join(file);
                 if !std::fs::read_to_string(&at).is_ok_and(|t| t.contains(text.as_str())) {
@@ -626,7 +628,7 @@ impl Agent {
                 break;
             }
             if let Some(first) = open.first() {
-                steps.checked("Something is missing in the code, so Kothar asks for it", false, &first.says);
+                steps.checked("Something is missing, so Kothar asks for it", false, &first.says);
                 // One at a time, which is what a small model can do.
                 self.turn(&format!(
                     "(From the app: the work is not complete. {}. Do this one thing now, with write_file for a new file or edit_file for a change, and change nothing else. This is {} now:\n{}\n)",
@@ -667,7 +669,7 @@ impl Agent {
         steps.checked(&title, true, "Counts the changes that were made with undo. What a command did is not counted.");
         let open = gaps();
         if !open.is_empty() {
-            let note = format!("This code is not complete yet. {}. Ask for it, or use a larger model.", open.iter().map(|g| g.says.as_str()).collect::<Vec<_>>().join(". "));
+            let note = format!("This is not complete yet. {}. Ask for it, or use a larger model.", open.iter().map(|g| g.says.as_str()).collect::<Vec<_>>().join(". "));
             (self.shared.on_event)(Event::Note { text: note });
         } else if nothing(tool) {
             let note = if files == 0 {
