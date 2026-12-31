@@ -20,6 +20,9 @@ sysinfo = { version = "0.40", default-features = false, features = ["system", "d
 ureq = { version = "3", default-features = false, features = ["json", "rustls", "platform-verifier"] }
 mxc-sdk = "=1.3.0"
 sha2 = "0.10"
+krilla = { version = "0.8", default-features = false, features = ["simple-text"] }
+pulldown-cmark = { version = "0.13", default-features = false }
+ttf-parser = "0.25"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

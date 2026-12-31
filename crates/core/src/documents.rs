@@ -316,7 +316,18 @@ pub fn table_check(path: &Path) -> Option<String> {
         }
         rows.push(r.iter().map(|c| String::from_utf8_lossy(c).trim().to_owned()).collect());
     }
-    (rows.len() > 1).then(|| check(&rows, 0, more))
+    (rows.len() > 1).then(|| check(&rows, 0, more) + &all_rows(&rows, more))
+}
+
+/// A model that sees only the sums puts those into rows. So it gets every row
+/// of a small table, and for others the hint that it has not seen them.
+fn all_rows(rows: &[Vec<String>], more: bool) -> String {
+    let text: Vec<String> = rows.iter().map(|r| r.join(" | ")).collect();
+    let text = text.join("\n");
+    if more || rows.len() > 25 || text.len() > 1_200 {
+        return "\nThe rows are not shown here. Read the file before you use one.".into();
+    }
+    format!("\nAll rows:\n{text}")
 }
 
 /// Counts what a small model cannot: rows, empty cells, sums and odd values.

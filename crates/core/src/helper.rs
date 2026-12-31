@@ -11,7 +11,7 @@ pub fn run_if_helper() {
         #[cfg(unix)]
         "guard" => crate::process::guard_main(&args[1..]),
         "file-tools" => match (args.get(1), args.get(2)) {
-            (Some(root), Some(approvals)) => match crate::tools::serve_stdio(root.as_ref(), approvals.as_ref()) {
+            (Some(reach), Some(approvals)) => match crate::tools::serve_stdio(reach.as_ref(), approvals.as_ref()) {
                 Ok(()) => 0,
                 Err(e) => {
                     eprintln!("file-tools: {e:#}");

@@ -9,7 +9,7 @@ const chat = $("chat");
 let setup = null; // What the computer has, from the Rust side.
 let model = null; // The id of the model in use, or being loaded.
 let ready = Promise.resolve(false); // Settles once the model is loaded.
-let thread = null; // { folder, tools }, or null when none is open.
+let thread = null; // { folder, sources, mode, parent, tools, missing }, or null when none is open.
 let download = null; // { id, got, total, checking } while one runs.
 let after = null; // What to do when the download is done.
 let opened = null; // The id of the open thread.
@@ -41,21 +41,25 @@ const nameOf = (id) => (id === APPLE ? "Apple Intelligence" : (local(id) ?? offe
 /* Pages */
 
 function show(page) {
-  for (const id of ["welcome", "home", "threads", "models"]) $(id).hidden = id !== page;
+  for (const id of ["welcome", "home", "threads", "files", "skills", "models"]) $(id).hidden = id !== page;
   $("desk").hidden = page !== "thread";
-  $("to-map").hidden = page !== "thread";
+  $("to-map").hidden = $("to-context").hidden = page !== "thread";
   $("bar").hidden = page === "welcome";
   $("to-chat").hidden = $("new").hidden = !thread;
-  for (const [id, p] of [["to-chat", "thread"], ["to-threads", "threads"], ["to-models", "models"]]) {
+  for (const [id, p] of [["to-chat", "thread"], ["to-threads", "threads"], ["to-files", "files"], ["to-skills", "skills"], ["to-models", "models"]]) {
     if (p === page) $(id).setAttribute("aria-current", "page");
     else $(id).removeAttribute("aria-current");
   }
-  if (page === "thread") $("text").focus();
+  if (page === "thread") {
+    $("text").focus();
+    if (opened && !$("send").disabled) skillIdeas();
+  }
   if (page === "home") drawLatest();
   if (page === "threads") drawThreads();
+  if (page === "files") drawFiles();
 }
 
-const pages = { welcome: "welcome-problem", home: "home-problem", models: "models-problem", threads: "threads-problem" };
+const pages = { welcome: "welcome-problem", home: "home-problem", models: "models-problem", skills: "skills-problem", threads: "threads-problem", files: "files-problem" };
 
 function problem(e) {
   const card = el("div", "card ask");
@@ -80,7 +84,7 @@ async function look() {
 function drawFolders() {
   $("recent").hidden = !setup.folders.length;
   $("folders").replaceChildren(...setup.folders.map((f) => {
-    const b = button("", "folder", () => openThread(f));
+    const b = button("", "folder", () => openThread({ folder: f }));
     b.append(leaf(f), el("span", "", f));
     return b;
   }));
@@ -100,6 +104,12 @@ function threadButton(t) {
   const b = button("", "folder", () => openSaved(t.id));
   b.append(el("b", "", t.title), el("span", "", `${t.folder ? leaf(t.folder) : "Chat"}, ${when(t.updated)}`));
   if (t.found) b.append(el("span", "", t.found));
+  if (t.sides.length) {
+    const n = el("span", "count", t.sides.length);
+    n.title = sidesText(t.sides.length);
+    n.setAttribute("aria-label", sidesText(t.sides.length));
+    b.firstChild.append(" ", n);
+  }
   return b;
 }
 
@@ -132,7 +142,12 @@ function savedRow(t) {
     b.setAttribute("aria-label", `${text}: ${t.title}`);
     return b;
   };
-  const normal = () => row.replaceChildren(threadButton(t), small("Rename", rename), small("Export", () => exportThread(t)), small("Delete", remove));
+  const sides = el("div", "sides");
+  sides.hidden = !$("search").value.trim();
+  sides.append(...t.sides.map(savedRow));
+  const more = small(sidesText(t.sides.length), () => { sides.hidden = !sides.hidden; more.setAttribute("aria-expanded", !sides.hidden); });
+  more.setAttribute("aria-expanded", !sides.hidden);
+  const normal = () => row.replaceChildren(threadButton(t), ...(t.sides.length ? [more] : []), small("Rename", rename), small("Export", () => exportThread(t)), small("Delete", remove), ...(t.sides.length ? [sides] : []));
   const rename = () => {
     const name = el("input");
     name.value = t.title;
@@ -143,6 +158,7 @@ function savedRow(t) {
         await invoke("rename_thread", { id: t.id, title: name.value });
         t.title = name.value.trim();
         normal();
+        drawTabs();
       } catch (e) {
         problem(e);
       }
@@ -158,13 +174,14 @@ function savedRow(t) {
     const yes = button("Delete for good", "", async () => {
       try {
         await invoke("delete_thread", { id: t.id });
-        if (opened === t.id) closeThread();
+        if (opened === t.id || thread?.parent === t.id) closeThread();
+        else drawTabs();
         drawThreads();
       } catch (e) {
         problem(e);
       }
     });
-    row.replaceChildren(el("div", "folder", `Delete "${t.title}"? The files in your folder stay.`), yes, button("Keep it", "plain", normal));
+    row.replaceChildren(el("div", "folder", `Delete "${t.title}"${t.sides.length ? ` and its ${sidesText(t.sides.length)}` : ""}? The files in your folder stay.`), yes, button("Keep it", "plain", normal));
     yes.focus();
   };
   normal();
@@ -187,7 +204,7 @@ async function openSaved(id) {
   calm();
   try {
     const t = await invoke("read_thread", { id });
-    openThread(t.folder, false, t);
+    openThread({ id, folder: t.folder }, { saved: t });
   } catch (e) {
     problem(e);
   }
@@ -202,7 +219,7 @@ function drawSaved(t) {
     for (const p of turn.parts) {
       if (p.type === "decided") {
         bubble = null;
-        add(el("div", "step", decided(p.allowed, p.what)));
+        add(el("div", "step", p.auto ? `Changed ${p.what} in Auto mode` : decided(p.allowed, p.what)));
       } else hear(p);
     }
   }
@@ -211,7 +228,9 @@ function drawSaved(t) {
 
 function closeThread() {
   turn++;
+  loading(false);
   thread = opened = null;
+  waitingFor = [];
   mapClear();
   chat.replaceChildren();
   $("to-chat").hidden = $("new").hidden = true;
@@ -467,7 +486,7 @@ function switchTo(id) {
   useModel(id);
   if (!thread) return show("home");
   show("thread");
-  if (id !== old) openThread(thread.folder, true);
+  if (id !== old) openThread({ keep: true });
 }
 
 $("model").onchange = () => {
@@ -479,52 +498,85 @@ $("model").onchange = () => {
 
 /* Threads */
 
-/** `saved` is a thread from the list, to go on with. */
-async function openThread(folder, keep = false, saved = null) {
+/** `start` says which one, as the Rust side takes it. `saved` is a thread from
+    the list. `from` is the name of the chat that a side chat starts from. */
+async function openThread(start, { saved = null, note = null, introduce: again = false, added = false, from = null } = {}) {
   const mine = ++turn;
+  Object.assign(offered, { since: null, ignored: 0 });
   if (!model) return show("models");
+  const { keep = false, beside = null } = start;
+  const folder = keep || beside ? thread.folder : (start.folder ?? null);
   // Steps of the closed thread can no longer be answered or taken back.
   for (const n of chat.querySelectorAll(".ask, .undo")) n.remove();
-  thread = { folder, tools: false };
   bubble = null;
   mapNewModel();
   if (!keep) {
+    const old = beside ? thread : null;
+    thread = { folder, sources: old?.sources ?? [], mode: saved?.mode ?? old?.mode ?? "write", parent: saved?.parent ?? null, tools: false };
     mapClear();
     chat.replaceChildren();
+    $("tabs").replaceChildren();
     opened = null;
+    looked = new Set();
+    waitingFor = [];
+    // A saved thread has its own. A new one takes those chosen for it.
+    if (!beside) on = saved ? [...saved.skills] : later;
+    if (!saved && !beside) later = [];
+    forNext = false;
+    drawChips();
   }
+  if (from) add(el("p", "note", `A side chat of "${from}". It knows what was said there so far. What you write here stays here.`));
   if (saved) drawSaved(saved);
-  $("title").textContent = $("to-chat").textContent = folder ? leaf(folder) : "Chat";
-  $("where").textContent = folder ? `${folder} · On this computer only` : "On this computer only";
-  $("text").placeholder = folder ? "Ask about the folder, or say what to change" : "Ask anything";
+  named();
   show("thread");
-  busy(true, `Getting ${nameOf(model)} ready`);
-  $("stop").hidden = true;
+  loading(true);
   let got;
   try {
     if (!(await ready)) throw "The model did not start. Choose another one under Models.";
     if (mine !== turn) return;
-    got = await invoke("open_thread", { folder, keep, id: saved?.id ?? null });
+    got = await invoke("open_thread", { start });
   } catch (e) {
     if (mine !== turn) return;
+    loading(false);
     busy(false);
     $("send").disabled = true;
     if (!chat.querySelector(".ask")) problem(e);
     return;
   }
   if (mine !== turn) return;
-  thread.tools = got.tools;
+  loading(false);
+  Object.assign(thread, { folder: got.folder, sources: got.sources, mode: got.mode, parent: got.parent, made: got.made, tools: got.tools, missing: got.missing });
   opened = got.id;
+  named();
+  drawTabs();
   if (keep) {
-    add(el("p", "note", `Now using ${nameOf(model)}. ${model === APPLE ? "It remembers less, so it works from the latest part of this thread." : "The thread carries on from here."}`));
+    add(el("p", "note", note ?? `Now using ${nameOf(model)}. ${model === APPLE ? "It remembers less, so it works from the latest part of this thread." : "The thread carries on from here."}`));
   }
-  if (got.missing) add(el("p", "note", "The folder of this thread is not there any more, so here Kothar can only chat."));
-  else if (folder && !got.tools) chatOnly(folder);
+  for (const s of got.said) add(el("p", "note", s));
+  if (got.missing) add(el("p", "note", "The folder of this thread is not there any more, so Kothar can't work in it."));
+  else if (got.folder && !got.tools) chatOnly(got.folder);
   if (got.undo) offerUndo();
-  const fresh = folder && got.tools && got.questions.length && !chat.querySelector(".user");
-  if (fresh) getting = introduce(mine, got.questions);
-  else busy(false);
+  drawMade();
+  askSupport(got.unknown);
+  const news = got.sources.length > 0 && (added || !!start.sources?.length);
+  const fresh = got.folder && got.tools && got.questions.length && !chat.querySelector(".user") && !got.parent && (!keep || again);
+  if (news) getting = introduce(mine, got.questions, true);
+  else if (fresh) getting = introduce(mine, got.questions);
+  else {
+    busy(false);
+    skillIdeas();
+  }
   look().catch(() => {}); // For the list of recent folders.
+}
+
+/** The names of the open thread and its folder, wherever they are shown. */
+function named() {
+  const { folder, sources } = thread;
+  $("title").textContent = $("to-chat").textContent = folder ? leaf(folder) : "Chat";
+  $("where").textContent = folder ? `${folder} · On this computer only` : "On this computer only";
+  $("text").placeholder = folder ? "Ask about the folder, or say what to change" : sources.length ? "Ask about what you added" : "Ask anything";
+  drawMode();
+  drawContext();
 }
 
 /** This model cannot open files, so offer one that can. */
@@ -542,38 +594,50 @@ function chatOnly(folder) {
 }
 
 /** Says what a folder is about before the user asks. Typing stays possible. */
-async function introduce(mine, questions) {
-  busy(true, `Getting to know ${leaf(thread.folder)}`);
+async function introduce(mine, questions, look = false) {
+  busy(true, look ? "Looking at what you added" : `Getting to know ${leaf(thread.folder)}`);
   $("send").hidden = $("send").disabled = false;
   try {
-    await invoke("send", {});
+    await invoke("send", { skills: [], look });
   } catch {
     // Only a welcome. The user can ask all the same.
   }
   getting = null;
   if (mine !== turn) return;
-  ideas(questions);
+  if (!on.length || look) for (const t of questions) idea(t);
+  skillIdeas();
   busy(false);
+  addWaiting();
 }
 
-/** Something to start with in a new project thread. */
-function ideas(questions) {
-  const row = add(el("div", "row"));
-  row.id = "ideas";
-  for (const t of questions) {
-    row.append(button(t, "soft", () => { $("text").value = t; $("composer").requestSubmit(); }));
-  }
+/** Something to say, as a button. One that ends in ":" waits for more words. */
+function idea(text, skill) {
+  const row = $("ideas") ?? add(Object.assign(el("div", "row"), { id: "ideas" }));
+  const shown = text.endsWith(":") ? text.replace(/:$/, "…") : text;
+  if ([...row.children].some((b) => b.textContent === shown)) return;
+  const b = button(shown, "soft", () => {
+    $("text").value = text.endsWith(":") ? `${text} ` : text;
+    if (!text.endsWith(":")) return $("composer").requestSubmit();
+    $("text").oninput();
+    $("text").focus();
+  });
+  if (skill) b.dataset.skill = skill;
+  row.append(b);
+  down();
 }
 
 $("open-project").onclick = async () => {
   const dir = await open({ directory: true, title: "Project folder" });
-  if (dir) openThread(dir);
+  if (dir) openThread({ folder: dir });
 };
-$("just-chat").onclick = () => openThread(null);
+$("just-chat").onclick = () => openThread({});
 $("to-home").onclick = $("new").onclick = () => show("home");
 $("to-chat").onclick = () => show("thread");
 $("to-models").onclick = () => show("models");
 $("to-threads").onclick = () => show("threads");
+startSkills();
+startContext();
+startFiles();
 
 function add(node) {
   chat.append(node);
@@ -582,14 +646,68 @@ function add(node) {
 }
 const down = () => { $("thread").scrollTop = $("thread").scrollHeight; };
 
+/** The logo, carved stroke by stroke. The strokes are those of mark.svg. */
+function carveLoader(box) {
+  if (box.firstChild) return;
+  const make = (tag, attributes) => {
+    const n = document.createElementNS("http://www.w3.org/2000/svg", tag);
+    for (const [k, v] of Object.entries(attributes)) n.setAttribute(k, v);
+    return n;
+  };
+  const svg = make("svg", { viewBox: "0 0 24 24" });
+  const strokes = ["M3 2h7L7.6 8v14H5.4V8z", "M22 3v7l-5.5-2.3L9.5 13l-1.200-1.800 7-4.700z", "M22 21v-7l-5.500 2.300L11 12.600l-1.300 1.700 5.600 3.900z"];
+  svg.append(...strokes.map((d) => make("path", { d, class: "ghost" })), ...strokes.map((d, i) => make("path", { d, class: `cut cut${i}` })),
+    ...[[5, 1.5], [21, 2.5], [21, 21.5]].map(([x, y], i) => make("path", { d: `M${x} ${y}l1.6.5-1.200 1.100z`, class: `chip-off cut${i}` })));
+  box.append(svg);
+}
+
+/** The model is on its way. The user can write, and sends once it is here. */
+let since = 0;
+function loading(on) {
+  busy(false);
+  $("send").disabled = on;
+  $("send").classList.toggle("loading", on);
+  $("send").setAttribute("aria-busy", on);
+  $("send").title = on ? "Works as soon as the model is ready" : "";
+  $("loader").hidden = !on;
+  if (!on) return;
+  since = performance.now();
+  $("loader-what").textContent = `Getting ${nameOf(model)} ready`;
+  $("loader-note").textContent = "You can write already. Send works as soon as it is ready.";
+  carveLoader($("carving"));
+  down();
+}
+setInterval(() => {
+  const s = Math.round((performance.now() - since) / 1000);
+  if (!$("loader").hidden && s >= 8) $("loader-note").textContent = `You can write already. A large model takes a while the first time: ${s} s so far.`;
+}, 1000);
+
+/** What goes on now, for as long as the answer is not complete. */
+let job = null;
+function drawWorking() {
+  if (!job || $("working").hidden) return;
+  const now = performance.now();
+  const s = Math.round((now - job.since) / 1000);
+  const quiet = now - job.heard > 8000;
+  $("working-what").textContent = `${job.step ?? job.what}, ${s} s`;
+  $("working-note").textContent = quiet ? "Still at work. A long text or file shows up only when it is complete, and that can take a few minutes." : "";
+  $("working-note").hidden = !quiet;
+}
+setInterval(drawWorking, 1000);
+
 function busy(on, what = "Thinking") {
   $("send").disabled = on;
   $("send").hidden = on;
   $("stop").hidden = !on;
   $("working").hidden = !on;
-  $("working").textContent = `${what}…`;
-  if (on) down();
-  else if (!$("desk").hidden) $("text").focus();
+  if (on) {
+    job = { what, since: performance.now(), heard: performance.now(), step: null };
+    carveLoader($("working-mark"));
+    drawWorking();
+    down();
+  }
+  // Not if the user is at work somewhere else on the page.
+  else if (!$("desk").hidden && [document.body, $("send"), $("stop")].includes(document.activeElement)) $("text").focus();
 }
 
 /** Shows the changed lines, with everything that stays the same left out. */
@@ -608,12 +726,13 @@ function lines(before, after) {
 
 const decided = (allowed, what) => allowed ? `Allowed: ${what}` : `Not allowed: ${what}. Kothar stopped. You can tell it what to do instead.`;
 
-function ask({ id, proposal }) {
+function ask({ id, proposal, warn }) {
   bubble = null;
   const card = add(el("section", "card ask"));
   const tile = el("div", "tile");
   if (proposal.kind === "command") {
-    card.append(el("h2", "", "Run this command in the folder?"));
+    card.append(el("h2", "", proposal.internet ? "Install this from the internet?" : "Run this command in the folder?"));
+    if (proposal.internet) card.append(el("p", "", "Only this install gets the internet. The packages go into this folder, and nothing in them runs yet. Check that the names are spelled right."));
     tile.append(el("pre", "", proposal.command));
   } else if (proposal.tool === "move_file") {
     card.append(el("h2", "", "Rename this file?"));
@@ -622,7 +741,13 @@ function ask({ id, proposal }) {
     const c = proposal.changes[0];
     card.append(el("h2", "", c.before === null ? "Create this file?" : "Change this file?"));
     tile.append(el("strong", "", short(c.path)), lines(c.before, c.after));
+    const kind = c.path.match(/\.(pdf|docx|xlsx)$/i)?.[1].toLowerCase();
+    if (kind) {
+      const name = { pdf: "a PDF", docx: "a Word file", xlsx: "an Excel file" }[kind];
+      card.append(el("p", "", `Kothar makes ${name} from this text.${c.before === null ? "" : " It replaces the whole file, with its pictures and layout."}`));
+    }
   }
+  if (warn) card.append(el("p", "warn", warn));
   const row = el("div", "row");
   const reply = async (allow) => {
     for (const b of row.children) b.disabled = true;
@@ -708,6 +833,7 @@ const short = (path = "") => (thread?.folder && path.startsWith(thread.folder) ?
 const did = {
   list_files: () => "Looked at the files",
   read_file: (a) => `Read ${short(a?.path)}`,
+  skill: (a) => `Used the skill ${a?.title}`,
   search_files: (a) => `Searched for "${a?.text ?? a?.query ?? ""}"`,
 };
 /* The map of the steps */
@@ -728,6 +854,7 @@ function mapClear() {
 /** Another model has not seen what the last one had in its memory. */
 function mapNewModel() {
   memory = null;
+  held = new Map();
   $("memory").hidden = true;
   forgotten(trees);
 }
@@ -763,6 +890,11 @@ function mapStep(step) {
   if (["working", "waiting"].includes(was) && was !== step.state) s.took = performance.now() - s.began;
   drawStep(s);
   mapDown(s.item);
+  if (job && step.state === "working") {
+    job.step = step.kind === "tool" ? step.title : step.kind === "answer" ? "Writes the answer" : null;
+    job.heard = performance.now();
+    drawWorking();
+  }
 }
 
 /** The words under the title of a step. */
@@ -843,11 +975,12 @@ function mapMemory({ used, size }) {
   $("memory").hidden = !used;
   $("memory-text").textContent = `Model's memory: ${used.toLocaleString()} of ${size.toLocaleString()} tokens, ${full}% full`;
   $("memory").querySelector("i").style.width = `${Math.max(full, 1)}%`;
+  if (panel() === "context") drawParts();
 }
 
 /** Follows the newest step, unless the user looks at something else. */
 function mapDown(node) {
-  if ($("map").hidden || $("map").matches(":hover") || $("map").contains(document.activeElement)) return;
+  if ($("map").hidden || $("map-box").hidden || $("map").matches(":hover") || $("map").contains(document.activeElement)) return;
   node.scrollIntoView({ block: "nearest" });
 }
 
@@ -860,15 +993,6 @@ setInterval(() => {
   }
 }, 1000);
 
-function showMap(on) {
-  $("map").hidden = !on;
-  $("to-map").setAttribute("aria-pressed", on);
-  localStorage.setItem("map", on ? "open" : "closed");
-}
-$("to-map").onclick = () => showMap($("map").hidden);
-$("map-close").onclick = () => { showMap(false); $("to-map").focus(); };
-showMap((localStorage.getItem("map") ?? (window.innerWidth > 980 ? "open" : "closed")) === "open");
-
 /** One thing that happened, from the model now or from a saved thread. */
 function hear(e) {
   if (e.type === "step") {
@@ -878,6 +1002,7 @@ function hear(e) {
   } else if (e.type === "memory") {
     mapMemory(e);
   } else if (e.type === "text") {
+    if (job) job.heard = performance.now();
     if (bubble || e.text.trim()) write((said) => said + e.text);
   } else if (e.type === "replace") {
     write(() => e.text);
@@ -888,6 +1013,20 @@ function hear(e) {
     bubble = null;
     const about = did[e.name.replace("kothar__", "")]?.(e.args);
     if (about) add(el("div", "step", about));
+    if (e.name.endsWith("read_file") && e.args?.path) {
+      looked.add(short(e.args.path));
+      if (panel() === "context") drawContext();
+    }
+  } else if (e.type === "made") {
+    bubble = null;
+    if (e.files.length) madeCard(e.files);
+    refreshMade();
+  } else if (e.type === "auto") {
+    bubble = null;
+    changedAlone(e.proposal);
+  } else if (e.type === "context") {
+    held = new Map(e.held.map((h) => [h.path, h]));
+    drawContext();
   } else if (e.type === "ask") {
     ask(e);
   }
@@ -911,7 +1050,12 @@ $("composer").onsubmit = async (ev) => {
   const mine = ++turn;
   $("text").value = "";
   $("text").oninput();
+  if ($("ideas")?.dataset.next) {
+    const used = [...$("ideas").children].some((b) => b.textContent === text);
+    offered.ignored = used ? 0 : offered.ignored + 1;
+  }
   $("ideas")?.remove();
+  untried.clear();
   add(el("div", "bubble user", text));
   bubble = null;
   busy(true);
@@ -922,17 +1066,41 @@ $("composer").onsubmit = async (ev) => {
     bubble = null;
   }
   let files = 0;
+  let failed = false;
+  const began = performance.now();
   try {
-    files = await invoke("send", { text });
+    files = await invoke("send", { text, skills: on, look: false });
   } catch (e) {
+    failed = true;
     if (mine === turn) problem(e);
   }
   if (mine !== turn) return; // Another model or thread took over.
   for (const n of chat.querySelectorAll(".ask .row")) n.closest(".ask").remove();
+  if (!failed) add(el("div", "step", `Finished in ${seconds(performance.now() - began)}`));
   if (files) offerUndo();
+  offerPlan();
   busy(false);
+  drawTabs();
+  addWaiting();
+  if (!failed && stopped !== mine) offerNext(mine);
 };
-$("stop").onclick = () => invoke("stop").catch(problem);
+
+/** What to ask next, after an answer where that helps. The app decides. */
+const offered = { since: null, ignored: 0 };
+let stopped = 0; // The turn that the user stopped.
+async function offerNext(mine) {
+  if (offered.since !== null) offered.since += 1;
+  const list = await invoke("next_questions", { past: { ...offered } }).catch(() => []);
+  // The user may have gone on, or be writing.
+  if (mine !== turn || !list.length || $("ideas") || $("text").value.trim()) return;
+  for (const t of list) idea(t);
+  $("ideas").dataset.next = "yes";
+  Object.assign(offered, { since: 0 });
+}
+$("stop").onclick = () => {
+  stopped = turn;
+  invoke("stop").catch(problem);
+};
 
 function offerUndo() {
   for (const old of chat.querySelectorAll(".undo")) old.remove();
@@ -943,6 +1111,7 @@ function offerUndo() {
       const done = await invoke("undo", { anyway });
       if (done.type === "changed") return later(done.files);
       card.replaceWith(el("div", "step", "Undone. The files are as they were."));
+      refreshMade();
     } catch (e) {
       b.disabled = false;
       problem(e);

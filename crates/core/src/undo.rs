@@ -71,12 +71,36 @@ impl Undo {
         self.write()
     }
 
+    /// Each file that is saved and still there, with its text from before.
+    pub fn before(&self) -> Vec<(PathBuf, Option<String>)> {
+        let text = |c: &String| std::fs::read(self.dir.join(c)).map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default();
+        self.saved.iter().filter(|s| s.path.is_file()).map(|s| (s.path.clone(), s.copy.as_ref().map(text))).collect()
+    }
+
     pub fn len(&self) -> usize {
         self.saved.len()
     }
 
     pub fn is_empty(&self) -> bool {
         self.saved.is_empty()
+    }
+
+    /// The files that are new since the turn began, and the ones that only got
+    /// another name, as old and new path.
+    pub fn made(&self) -> (Vec<PathBuf>, Vec<(PathBuf, PathBuf)>) {
+        let mut gone: Vec<(PathBuf, String)> = Vec::new();
+        for s in self.saved.iter().filter(|s| !s.path.exists()) {
+            gone.extend(s.copy.as_ref().map(|c| (s.path.clone(), mark(&self.dir.join(c)))));
+        }
+        let (mut new, mut moved) = (Vec::new(), Vec::new());
+        for s in self.saved.iter().filter(|s| s.copy.is_none() && s.path.is_file()) {
+            let now = mark(&s.path);
+            match gone.iter().position(|g| g.1 == now) {
+                Some(i) => moved.push((gone.remove(i).0, s.path.clone())),
+                None => new.push(s.path.clone()),
+            }
+        }
+        (new, moved)
     }
 
     /// Puts every saved file back. Files that did not exist are removed. It
@@ -117,7 +141,7 @@ impl Undo {
 }
 
 /// What tells one content of a file from another.
-fn mark(path: &PathBuf) -> String {
+fn mark(path: &std::path::Path) -> String {
     match std::fs::read(path) {
         Ok(bytes) => Sha256::digest(&bytes).iter().map(|b| format!("{b:02x}")).collect(),
         Err(_) => "no file".into(),
@@ -127,6 +151,20 @@ fn mark(path: &PathBuf) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tells_new_files_from_renamed_ones() {
+        let t = tempfile::tempdir().unwrap();
+        let p = |n: &str| t.path().join(n);
+        std::fs::write(p("old.txt"), "x").unwrap();
+        let mut u = Undo::open(p("undo"));
+        for n in ["old.txt", "name.txt", "new.pdf", "never.txt"] {
+            u.save(p(n)).unwrap();
+        }
+        std::fs::rename(p("old.txt"), p("name.txt")).unwrap();
+        std::fs::write(p("new.pdf"), "y").unwrap();
+        assert_eq!(u.made(), (vec![p("new.pdf")], vec![(p("old.txt"), p("name.txt"))]));
+    }
 
     #[test]
     fn puts_files_back_after_a_restart() {
