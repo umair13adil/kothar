@@ -50,6 +50,10 @@ Run these on your own computer before you open a pull request. The automatic bui
 | `crates/core/src/download.rs` | Downloads a model, goes on after a stop, and checks it. |
 | `crates/core/src/apple.rs`, `apple/` | Apple Intelligence, for chat only. |
 | `crates/core/src/documents.rs` | Text out of PDF, Word, Excel and PowerPoint files, and the check of tables. |
+| `crates/core/src/formats.rs` | Every file type Kothar knows, and what it can do with each. Start here to add one. |
+| `crates/core/src/make.rs`, `fonts/` | Makes PDF, Word and Excel files from plain text. The fonts in PDFs are Noto Sans, under the Open Font License. |
+| `crates/core/src/archive.rs`, `logs.rs` | Opens zip files for as long as a chat is open, and counts what is in logs. |
+| `crates/core/src/code.rs` | Notices code that a model left incomplete. |
 | `crates/core/src/project.rs`, `skills/folder-*` | What a model is told about a folder: an overview, the code that fits a question, and a skill for each kind of folder. |
 | `crates/core/src/skills.rs`, `skills/` | The skills people can add to a thread, and what each may do. |
 | `crates/core/src/agent.rs` | Talks to goose over the Agent Client Protocol. |
