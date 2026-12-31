@@ -96,9 +96,9 @@ impl Apple {
 }
 
 impl Chat for Apple {
-    fn prompt(&self, text: &str) -> Result<()> {
+    fn prompt(&self, earlier: &str, text: &str) -> Result<()> {
         let ends = self.ends.lock().unwrap();
-        self.send(json!({ "prompt": text }))?;
+        self.send(json!({ "prompt": format!("{earlier}{text}") }))?;
         match ends.recv() {
             Ok(Ok(())) => Ok(()),
             Ok(Err(e)) => bail!(e),
@@ -165,11 +165,11 @@ done
             }
         })
         .unwrap();
-        a.prompt("hi").unwrap();
+        a.prompt("", "hi").unwrap();
         assert_eq!(*said.lock().unwrap(), "Hello");
-        assert!(a.prompt("bad").is_err());
-        a.prompt("hi").unwrap();
+        assert!(a.prompt("", "bad").is_err());
+        a.prompt("", "hi").unwrap();
         a.close();
-        assert!(a.prompt("hi").is_err());
+        assert!(a.prompt("", "hi").is_err());
     }
 }

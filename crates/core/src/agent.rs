@@ -20,20 +20,14 @@ use std::time::Duration;
 
 /// Something the user can talk to: the agent, or Apple Intelligence.
 pub trait Chat: Send + Sync {
-    /// Sends one message and waits until the answer is complete.
-    fn prompt(&self, text: &str) -> Result<()>;
+    /// Sends one message and waits until the answer is complete. `earlier` is
+    /// what was said before, if this model has not seen it.
+    fn prompt(&self, earlier: &str, text: &str) -> Result<()>;
     fn cancel(&self) -> Result<()>;
     /// Stops it, also while it is working. Safe to call twice.
     fn close(&self);
     fn answer(&self, _id: u64, _allow: bool) -> Result<()> {
         bail!("this question is no longer open")
-    }
-    /// Files changed by approved edits this turn. Commands are not covered.
-    fn undo_count(&self) -> usize {
-        0
-    }
-    fn undo(&self) -> Result<usize> {
-        Ok(0)
     }
 }
 
@@ -49,6 +43,8 @@ pub struct AgentConfig {
     pub context: u32,
     /// Off for models that cannot use tools. Then the agent only chats.
     pub tools: bool,
+    /// Gets the files changed by approved edits. Commands are not covered.
+    pub undo: Arc<Mutex<Undo>>,
 }
 
 #[derive(Clone, Debug, serde::Serialize)]
@@ -103,7 +99,7 @@ struct Shared {
     asks: Mutex<HashMap<u64, Waiting>>,
     /// Tool call id to tool name. The question itself has only a title.
     names: Mutex<HashMap<String, String>>,
-    undo: Mutex<Undo>,
+    undo: Arc<Mutex<Undo>>,
     on_event: Box<dyn Fn(Event) + Send + Sync>,
 }
 
@@ -114,6 +110,7 @@ pub struct Agent {
     session: String,
     /// It works in a folder, and does not only chat.
     tools: bool,
+    home: PathBuf,
 }
 
 const SYSTEM_PROMPT: &str = "\
@@ -174,6 +171,15 @@ fn write_goose_settings(home: &Path, prompt: &str) -> Result<()> {
     Ok(())
 }
 
+/// goose keeps whole conversations, with the text of files, in its logs and in
+/// a database, and its settings hold the overview of the folder. Kothar has its own threads, which the user can delete, so
+/// nothing may stay behind in a second place.
+fn forget(home: &Path) {
+    for dir in ["state", "data", "config"] {
+        let _ = std::fs::remove_dir_all(home.join(dir));
+    }
+}
+
 impl Agent {
     pub fn start(cfg: &AgentConfig, on_event: impl Fn(Event) + Send + Sync + 'static) -> Result<Self> {
         let root = crate::tools::canonical_root(&cfg.folder)?;
@@ -181,6 +187,7 @@ impl Agent {
             crate::project::read_ahead(&root);
         }
         let prompt = if cfg.tools { project_prompt(&root) } else { CHAT_PROMPT.into() };
+        forget(&cfg.home);
         write_goose_settings(&cfg.home, &prompt)?;
         let approvals = Approvals::fresh(cfg.home.join("approvals"))?;
         let log = std::fs::File::create(cfg.home.join("agent.log"))?;
@@ -233,7 +240,7 @@ impl Agent {
             replies: Default::default(),
             asks: Default::default(),
             names: Default::default(),
-            undo: Default::default(),
+            undo: cfg.undo.clone(),
             turn: Default::default(),
             on_event: Box::new(on_event),
         });
@@ -248,7 +255,7 @@ impl Agent {
             reader.replies.lock().unwrap().clear();
         });
 
-        let mut agent = Self { shared, child: Mutex::new(child), next: AtomicU64::new(1), session: String::new(), tools: cfg.tools };
+        let mut agent = Self { shared, child: Mutex::new(child), next: AtomicU64::new(1), session: String::new(), tools: cfg.tools, home: cfg.home.clone() };
         let short = Some(Duration::from_secs(60));
         agent.request(
             "initialize",
@@ -277,26 +284,10 @@ impl Agent {
         Ok(())
     }
 
-    fn request(&self, method: &str, params: Value, limit: Option<Duration>) -> Result<Value> {
-        let id = self.next.fetch_add(1, Ordering::Relaxed);
-        let (tx, rx) = channel();
-        self.shared.replies.lock().unwrap().insert(id, tx);
-        self.shared.send(&json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params }))?;
-        let got = match limit {
-            Some(d) => rx.recv_timeout(d).map_err(|e| anyhow::anyhow!("{method}: {e}")),
-            None => rx.recv().map_err(|_| anyhow::anyhow!("the agent stopped")),
-        };
-        got?
-    }
-}
-
-impl Chat for Agent {
-    fn prompt(&self, text: &str) -> Result<()> {
-        *self.shared.undo.lock().unwrap() = Undo::default();
-        let asked = text;
-        let mut text = text.to_owned();
+    fn work(&self, earlier: &str, asked: &str) -> Result<()> {
+        let mut text = format!("{earlier}{asked}");
         if self.tools {
-            let places = crate::project::related(&self.shared.root, &text);
+            let places = crate::project::related(&self.shared.root, asked);
             let change = crate::project::asks_for_a_change(asked);
             if change {
                 // Small models that can already see the text like to answer
@@ -329,6 +320,27 @@ impl Chat for Agent {
             }
         }
         Ok(())
+    }
+
+    fn request(&self, method: &str, params: Value, limit: Option<Duration>) -> Result<Value> {
+        let id = self.next.fetch_add(1, Ordering::Relaxed);
+        let (tx, rx) = channel();
+        self.shared.replies.lock().unwrap().insert(id, tx);
+        self.shared.send(&json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params }))?;
+        let got = match limit {
+            Some(d) => rx.recv_timeout(d).map_err(|e| anyhow::anyhow!("{method}: {e}")),
+            None => rx.recv().map_err(|_| anyhow::anyhow!("the agent stopped")),
+        };
+        got?
+    }
+}
+
+impl Chat for Agent {
+    fn prompt(&self, earlier: &str, asked: &str) -> Result<()> {
+        self.shared.undo.lock().unwrap().clear();
+        let result = self.work(earlier, asked);
+        self.shared.undo.lock().unwrap().turn_ended()?;
+        result
     }
 
     fn cancel(&self) -> Result<()> {
@@ -371,26 +383,19 @@ impl Chat for Agent {
         Ok(())
     }
 
-    fn undo_count(&self) -> usize {
-        self.shared.undo.lock().unwrap().len()
-    }
-
-    fn undo(&self) -> Result<usize> {
-        self.shared.undo.lock().unwrap().restore()
-    }
-
     fn close(&self) {
         // goose stops, and stops the file tools, when its input closes.
         self.shared.stdin.lock().unwrap().take();
         let mut child = self.child.lock().unwrap();
         for _ in 0..30 {
             if !matches!(child.try_wait(), Ok(None)) {
-                return;
+                break;
             }
             std::thread::sleep(Duration::from_millis(100));
         }
-        let _ = child.kill();
+        let _ = child.kill(); // Does nothing if it already ended.
         let _ = child.wait();
+        forget(&self.home);
     }
 }
 

@@ -13,6 +13,7 @@
   <button id="new" class="plain" hidden>New thread</button>
   <span class="gap"></span>
   <button id="download" class="soft" hidden></button>
+  <button id="to-threads" class="soft">Threads</button>
   <button id="to-models" class="soft">Models</button>
 </header>
 
@@ -45,6 +46,7 @@
     <button id="just-chat" class="pick"><b>Just chat</b><span>Ask anything. No files are opened.</span></button>
   </div>
   <section id="recent" hidden><h2>Recent projects</h2><div id="folders"></div></section>
+  <section id="latest" hidden><h2>Recent threads</h2><div id="last-threads"></div></section>
   <p class="muted">Kothar can't open anything outside the folder you pick.</p>
   <div id="home-problem" role="alert"></div>
 </main>
@@ -61,6 +63,13 @@
   <button id="stop" type="button" class="tint" hidden>Stop</button>
   <button id="send" class="coral">Send</button>
 </form>
+
+<main id="threads" class="page" hidden>
+  <div class="top"><div><h1>Threads</h1><p class="muted">Saved on this computer only, until you delete them.</p></div></div>
+  <input id="search" type="search" placeholder="Search all threads" aria-label="Search all threads">
+  <div id="threads-problem" role="alert"></div>
+  <div id="found" aria-live="polite"></div>
+</main>
 
 <main id="models" class="page wide" hidden>
   <div class="top"><div><h1>Models</h1><p class="muted">Switch whenever you like, even in the middle of a thread.</p></div><button id="add-file" class="soft">Add a model file</button></div>

@@ -216,6 +216,9 @@ const COMMON: &[&str] = &[
 /// The places in the project that have most to do with a question, so that the
 /// model starts from the code and not from a guess. Empty if nothing stands out.
 pub fn related(root: &Path, question: &str) -> String {
+    if let Some(papers) = all_papers(root, question) {
+        return papers;
+    }
     let words = keywords(question);
     let lower = question.to_lowercase();
     let deep = lower.split(|c: char| !c.is_alphanumeric()).any(|w| DEEP.contains(&w));
@@ -295,6 +298,99 @@ pub fn related(root: &Path, question: &str) -> String {
         out += &format!("--- {name}, from line {} ---\n{}\n", start.saturating_sub((window - WINDOW) / 4) + 1, part.join("\n"));
     }
     out
+}
+
+const MAX_PAPERS: usize = 9_000;
+
+/// For a question about a folder of invoices and the like: every one of them.
+/// A search by words misses the invoice that is in another language, and the
+/// user pays too late. `None` if the question is about something else.
+fn all_papers(root: &Path, question: &str) -> Option<String> {
+    let files = tools::files(root);
+    let words = keywords(question);
+    let polite = ["thank", "thanks", "hello", "okay", "great", "good", "nice", "yes"];
+    let empty = words.iter().all(|w| polite.contains(&w.as_str()));
+    if question == INTRODUCE || empty && question.split_whitespace().count() < 5 {
+        return None;
+    }
+    if pick(&files)?.name != "folder-paperwork" || asks_for_a_change(question) {
+        return None;
+    }
+    // "What is in the Northgate invoice?" is about one file.
+    let one = |w: &String| {
+        let n = files.iter().filter(|f| f.to_lowercase().contains(w.as_str())).count();
+        w.len() > 3 && n > 0 && n * 3 <= files.len()
+    };
+    if words.iter().any(one) {
+        return None;
+    }
+    let texts = [".txt", ".md"];
+    let papers: Vec<&String> =
+        files.iter().filter(|f| documents::is_document(f) || documents::is_table(f) || texts.iter().any(|e| f.to_lowercase().ends_with(e))).collect();
+    let ahead = papers.iter().filter(|f| documents::is_document(f)).take(60).map(|f| root.join(f)).collect();
+    documents::read_ahead(ahead, Duration::from_secs(15)); // Most are read already.
+    let share = (MAX_PAPERS / papers.len().max(1)).clamp(250, 1_500);
+    let (mut read, mut paid, mut unread, mut left) = (String::new(), String::new(), String::new(), Vec::new());
+    let mut count = 0;
+    for name in papers {
+        let path = root.join(name);
+        if let Some(why) = documents::known_problem(&path) {
+            unread += &format!("- {name}: {why}\n");
+        } else if read.len() + paid.len() > MAX_PAPERS {
+            left.push(name.as_str());
+        } else if documents::is_table(name) {
+            match documents::table_check(&path) {
+                Some(check) => read += &format!("--- {name}, a table and not an invoice, checked by the app ---\n{}\n", cut(&check, share)),
+                None => left.push(name),
+            }
+        } else {
+            let text = if documents::is_document(name) { documents::known_text(&path) } else { std::fs::read_to_string(&path).ok() };
+            match text {
+                Some(t) => {
+                    count += 1;
+                    let part = format!("--- {name} ---\n{}\n", gist(&t, share));
+                    if says_paid(&t) { paid += &part } else { read += &part }
+                }
+                None => left.push(name),
+            }
+        }
+    }
+    unread.extend(files.iter().filter(|f| documents::is_closed(f)).map(|f| format!("- {f}: Kothar cannot open this format\n")));
+    let mut out = format!("These are the papers in the folder, {count} in all. Go through every one, in any language, before you answer.\n{read}");
+    if !paid.is_empty() {
+        out += &format!("\nALREADY PAID, so nothing is left to pay for these:\n{paid}");
+    }
+    if !unread.is_empty() {
+        out += &format!("\nThese could not be read. Name them at the end of your answer, with the reason:\n{unread}");
+    }
+    if !left.is_empty() {
+        out += &format!("There was no room for these. Say that you did not look at them: {}\n", left.join(", "));
+    }
+    Some(out)
+}
+
+/// The paper itself says that it was paid. Small models read over it.
+fn says_paid(text: &str) -> bool {
+    let marks = ["paid on ", "paid in full", "payment received", "bezahlt am ", "betrag dankend erhalten", "payé le ", "pagado el "];
+    let not = ["not paid", "unpaid", "be paid", "if paid", "when paid", "nicht bezahlt"];
+    text.lines().map(|l| l.trim().to_lowercase()).any(|l| (l == "paid" || marks.iter().any(|m| l.contains(m))) && !not.iter().any(|n| l.contains(n)))
+}
+
+/// A paper in few words: all of it, or how it starts and the lines with
+/// numbers, which hold the amounts and dates.
+fn gist(text: &str, max: usize) -> String {
+    let lines: Vec<&str> = text.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+    if lines.iter().map(|l| l.len() + 1).sum::<usize>() <= max {
+        return lines.join("\n");
+    }
+    let mut out = String::new();
+    for (i, l) in lines.iter().enumerate() {
+        if (i < 3 || l.chars().any(|c| c.is_ascii_digit())) && out.len() + l.len() < max {
+            out += l;
+            out.push('\n');
+        }
+    }
+    out + "(only the main lines)"
 }
 
 /// For "find a bug" without a hint where: the file where the program starts,
@@ -523,6 +619,28 @@ mod tests {
         let (t, _) = project(&[("tests.txt", "x"), ("util.py", "def add(a, b):\n    return a - b\n")]);
         let r = related(&tools::canonical_root(t.path()).unwrap(), "Find a bug and suggest a fix");
         assert!(r.contains("return a - b"), "{r}");
+    }
+
+    #[test]
+    fn gives_every_paper_for_a_question_about_them() {
+        let long = format!("Miete GmbH\n{}Zu zahlen: 318,20 EUR bis 8. Januar 2027\n", "Vielen Dank.\n".repeat(900));
+        let (t, _) = project(&[
+            ("notes.txt", "Invoice Northgate\nDue 89.00 GBP, to be paid on time"),
+            ("lindholm.txt", "Invoice Lindholm\nPAID on 20 November 2026"),
+            ("rechnung-17.txt", &long),
+            ("invoice-bad.pdf", "x"),
+            ("invoice-old.pages", "x"),
+            ("receipt-b.pages", "x"),
+            ("costs.csv", "day,amount\nMon,3\n"),
+        ]);
+        let root = tools::canonical_root(t.path()).unwrap();
+        let r = related(&root, "What do I still have to pay, and by when?");
+        for want in ["89.00 GBP", "318,20 EUR", "- invoice-bad.pdf: ", "- invoice-old.pages: ", "3 in all", "for these:\n--- lindholm.txt", "a table and not an invoice"] {
+            assert!(r.contains(want), "{want} is missing in {r}");
+        }
+        assert!(r.len() < 4_000);
+        assert!(!related(&root, "What does rechnung-17 say?").contains("in all"));
+        assert_eq!(related(&root, "Thanks!"), "");
     }
 
     #[test]

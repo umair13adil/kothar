@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod settings;
+mod threads;
 
 use kothar_core::agent::{Agent, AgentConfig, Chat, Event};
 use kothar_core::apple::{self, Apple};
@@ -10,12 +11,16 @@ use kothar_core::download;
 use kothar_core::library::{self, Local};
 use kothar_core::llama::{Llama, LlamaConfig};
 use kothar_core::project;
+use kothar_core::policy::Proposal;
 use kothar_core::source::ModelSource;
+use kothar_core::undo::{Restored, Undo};
 use settings::Settings;
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use tauri::{Emitter, Manager, State};
+use threads::{Part, Thread, Turn};
 
 #[derive(Default)]
 struct App {
@@ -39,13 +44,17 @@ struct Server {
     ids: Vec<String>,
 }
 
-/// What was said, so that another model can go on with it.
+/// The open thread.
 #[derive(Default)]
 struct Talk {
-    turns: Vec<(String, String)>,
-    /// The model has not seen `turns` yet.
+    thread: Thread,
+    /// The model has not seen the turns of the thread yet.
     recap: bool,
-    reply: Arc<Mutex<String>>,
+    /// Counts how often a thread was opened, to know late words of an old one.
+    opened: u64,
+    undo: Arc<Mutex<Undo>>,
+    /// Questions to the user that are open, with what they are about.
+    asks: HashMap<u64, String>,
 }
 
 type Reply<T> = Result<T, String>;
@@ -61,6 +70,7 @@ struct Places {
     apple: PathBuf,
     data: PathBuf,
     models: PathBuf,
+    threads: PathBuf,
 }
 
 fn places(app: &tauri::AppHandle) -> anyhow::Result<Places> {
@@ -74,6 +84,7 @@ fn places(app: &tauri::AppHandle) -> anyhow::Result<Places> {
         llama: engines.join("llama").join(format!("llama-server{exe}")),
         goose: engines.join("goose").join(format!("goose{exe}")),
         apple: engines.join("apple").join("kothar-apple"),
+        threads: data.join("threads"),
         data,
         models,
     })
@@ -190,45 +201,71 @@ fn context() -> u32 {
 
 #[derive(serde::Serialize)]
 struct Opened {
+    /// Of the thread.
+    id: String,
     /// Whether it can use files.
     tools: bool,
     /// What to offer the user to ask in this folder. Empty if it is empty.
     questions: Vec<&'static str>,
+    /// Files of the last turn that can be put back.
+    undo: usize,
+    /// The folder of a saved thread is gone, so it can only chat.
+    missing: bool,
 }
 
 /// Starts a thread, in a project folder or as a plain chat. With `keep` it
-/// goes on with the current conversation.
+/// goes on with the open one, and with `id` with a saved one.
 #[tauri::command(async)]
-fn open_thread(app: tauri::AppHandle, state: State<App>, folder: Option<PathBuf>, keep: bool) -> Reply<Opened> {
+fn open_thread(app: tauri::AppHandle, state: State<App>, folder: Option<PathBuf>, keep: bool, id: Option<String>) -> Reply<Opened> {
     let _one = state.changing.lock().unwrap();
     let p = places(&app).map_err(text)?;
     let model = state.model.lock().unwrap().clone().ok_or("Choose a model first.")?;
+    let saved = id.map(|id| threads::read(&p.threads, &id)).transpose().map_err(text)?;
     close_chat(&state);
-    let reply = Arc::new(Mutex::new(String::new()));
-    {
+    let (opened, id, undo, folder) = {
         let mut talk = state.talk.lock().unwrap();
+        if let Some(t) = saved {
+            talk.thread = t;
+        } else if !keep {
+            talk.thread = Thread::new(folder);
+        }
+        talk.thread.model = model.clone();
+        talk.recap = !talk.thread.turns.is_empty();
+        talk.opened += 1;
+        talk.asks.clear();
         if !keep {
-            talk.turns.clear();
+            let dir = threads::place(&p.threads, &talk.thread.id).map_err(text)?;
+            talk.undo = Arc::new(Mutex::new(Undo::open(dir.join("undo"))));
         }
-        // The model was changed in the middle of a reply: keep that part.
-        let part = std::mem::take(&mut *talk.reply.lock().unwrap());
-        if let Some(last) = talk.turns.last_mut().filter(|t| t.1.is_empty()) {
-            last.1 = part;
-        }
-        talk.recap = !talk.turns.is_empty();
-        talk.reply = reply.clone();
-    }
+        (talk.opened, talk.thread.id.clone(), talk.undo.clone(), talk.thread.folder.clone())
+    };
+    let missing = folder.as_ref().is_some_and(|f| !f.is_dir());
+    let folder = folder.filter(|_| !missing);
     let window = app.clone();
     let on_event = move |e: Event| {
+        let state = window.state::<App>();
+        let mut talk = state.talk.lock().unwrap();
         // The last words of a thread that was closed do not belong in this one.
-        if !Arc::ptr_eq(&window.state::<App>().talk.lock().unwrap().reply, &reply) {
+        if talk.opened != opened {
             return;
         }
-        match &e {
-            Event::Text { text } => reply.lock().unwrap().push_str(text),
-            Event::Replace { text } => *reply.lock().unwrap() = text.clone(),
-            _ => {}
+        if let Event::Ask { id, proposal } = &e {
+            let what = about(proposal, talk.thread.folder.as_deref());
+            talk.asks.insert(*id, what);
         }
+        if let Some(turn) = talk.thread.turns.last_mut() {
+            match &e {
+                Event::Text { text } => turn.add_text(text),
+                Event::Replace { text } => turn.replace_text(text.clone()),
+                Event::Note { text } => turn.parts.push(Part::Note { text: text.clone() }),
+                // The other tools are in the thread as something to decide on.
+                Event::Tool { name, args } if ["list_files", "read_file", "search_files"].iter().any(|t| name.ends_with(t)) => {
+                    turn.parts.push(Part::Tool { name: name.clone(), args: args.clone() });
+                }
+                Event::Tool { .. } | Event::Ask { .. } => {}
+            }
+        }
+        drop(talk);
         let _ = window.emit("agent", e);
     };
     let (chat, tools): (Arc<dyn Chat>, bool) = if model == apple::ID {
@@ -253,6 +290,7 @@ fn open_thread(app: tauri::AppHandle, state: State<App>, folder: Option<PathBuf>
                 model,
                 context: context(),
                 tools,
+                undo: undo.clone(),
             },
             on_event,
         )
@@ -270,7 +308,17 @@ fn open_thread(app: tauri::AppHandle, state: State<App>, folder: Option<PathBuf>
         })
         .map_err(text)?;
     }
-    Ok(Opened { tools, questions })
+    let undo = undo.lock().unwrap().len();
+    Ok(Opened { id, tools, questions, undo, missing })
+}
+
+/// A change in one line, for the saved thread.
+fn about(p: &Proposal, folder: Option<&std::path::Path>) -> String {
+    let short = |f: &std::path::Path| folder.and_then(|root| f.strip_prefix(root).ok()).unwrap_or(f).display().to_string();
+    match p {
+        Proposal::Command { command } => command.clone(),
+        Proposal::Files { changes, .. } => changes.iter().map(|c| short(&c.path)).collect::<Vec<_>>().join(" to "),
+    }
 }
 
 fn close_chat(state: &App) {
@@ -286,11 +334,12 @@ fn chat(state: &State<App>) -> Reply<Arc<dyn Chat>> {
 }
 
 /// The end of the conversation, for a model that has not seen it.
-fn recap(turns: &[(String, String)], limit: usize) -> String {
+fn recap(turns: &[Turn], limit: usize) -> String {
     let mut parts = Vec::new();
     let mut size = 0;
-    for (user, reply) in turns.iter().rev() {
-        let part = format!("User: {user}\nAssistant: {reply}\n");
+    for t in turns.iter().rev() {
+        let user = t.user.as_ref().map_or(String::new(), |u| format!("User: {u}\n"));
+        let part = format!("{user}Assistant: {}\n", t.reply());
         size += part.len();
         if size > limit {
             break;
@@ -307,40 +356,46 @@ fn recap(turns: &[(String, String)], limit: usize) -> String {
 /// Returns how many files can be put back. Without `text` the model says what
 /// the folder is about.
 #[tauri::command(async)]
-fn send(state: State<App>, text: Option<String>) -> Reply<usize> {
-    let text = text.unwrap_or_else(|| project::INTRODUCE.into());
+fn send(app: tauri::AppHandle, state: State<App>, text: Option<String>) -> Reply<usize> {
+    let p = places(&app).map_err(self::text)?;
     let chat = chat(&state)?;
     let small = state.model.lock().unwrap().as_deref() == Some(apple::ID);
-    let (message, reply) = {
+    let (earlier, opened, undo) = {
         let mut talk = state.talk.lock().unwrap();
-        let before = if std::mem::take(&mut talk.recap) {
-            recap(&talk.turns, if small { 3_000 } else { 16_000 })
+        let earlier = if std::mem::take(&mut talk.recap) {
+            recap(&talk.thread.turns, if small { 3_000 } else { 16_000 })
         } else {
             String::new()
         };
-        talk.reply.lock().unwrap().clear();
-        let message = before + &text;
-        talk.turns.push((text, String::new()));
-        (message, talk.reply.clone())
+        talk.thread.turns.push(Turn { user: text.clone(), parts: vec![] });
+        talk.thread.updated = threads::now();
+        // Before the answer too, so that a crash does not lose the question.
+        talk.thread.save(&p.threads).map_err(self::text)?;
+        (earlier, talk.opened, talk.undo.clone())
     };
-    let result = chat.prompt(&message).map_err(self::text);
+    let result = chat.prompt(&earlier, text.as_deref().unwrap_or(project::INTRODUCE)).map_err(self::text);
     {
         let mut talk = state.talk.lock().unwrap();
-        // Not if another thread was opened meanwhile.
-        if Arc::ptr_eq(&talk.reply, &reply) {
-            let said = std::mem::take(&mut *reply.lock().unwrap());
-            if let Some(last) = talk.turns.last_mut() {
-                last.1 = said;
-            }
+        // Not if another thread was opened meanwhile. Then it was saved there.
+        if talk.opened == opened {
+            talk.thread.save(&p.threads).map_err(self::text)?;
         }
     }
     result?;
-    Ok(chat.undo_count())
+    let files = undo.lock().unwrap().len();
+    Ok(files)
 }
 
 #[tauri::command(async)]
 fn answer(state: State<App>, id: u64, allow: bool) -> Reply<()> {
-    chat(&state)?.answer(id, allow).map_err(text)
+    chat(&state)?.answer(id, allow).map_err(text)?;
+    let mut talk = state.talk.lock().unwrap();
+    if let Some(what) = talk.asks.remove(&id) {
+        if let Some(turn) = talk.thread.turns.last_mut() {
+            turn.parts.push(Part::Decided { what, allowed: allow });
+        }
+    }
+    Ok(())
 }
 
 #[tauri::command(async)]
@@ -348,9 +403,64 @@ fn stop(state: State<App>) -> Reply<()> {
     chat(&state)?.cancel().map_err(text)
 }
 
+/// Puts the files of the last turn back. If they were changed since, it only
+/// says so, unless `anyway`.
 #[tauri::command(async)]
-fn undo(state: State<App>) -> Reply<usize> {
-    chat(&state)?.undo().map_err(text)
+fn undo(state: State<App>, anyway: bool) -> Reply<Restored> {
+    let undo = state.talk.lock().unwrap().undo.clone();
+    let done = undo.lock().unwrap().restore(anyway).map_err(text);
+    done
+}
+
+/// Saved threads with these words in them, or all.
+#[tauri::command(async)]
+fn list_threads(app: tauri::AppHandle, search: String) -> Reply<Vec<threads::Head>> {
+    Ok(threads::list(&places(&app).map_err(text)?.threads, &search))
+}
+
+#[tauri::command(async)]
+fn read_thread(app: tauri::AppHandle, id: String) -> Reply<Thread> {
+    threads::read(&places(&app).map_err(text)?.threads, &id).map_err(text)
+}
+
+#[tauri::command(async)]
+fn rename_thread(app: tauri::AppHandle, state: State<App>, id: String, title: String) -> Reply<()> {
+    let p = places(&app).map_err(text)?;
+    let title: String = title.trim().chars().take(120).collect();
+    if title.is_empty() {
+        return Err("A thread needs a name.".into());
+    }
+    let mut talk = state.talk.lock().unwrap();
+    if talk.thread.id == id {
+        talk.thread.title = title;
+        return talk.thread.save(&p.threads).map_err(text);
+    }
+    let mut t = threads::read(&p.threads, &id).map_err(text)?;
+    t.title = title;
+    t.save(&p.threads).map_err(text)
+}
+
+/// Also ends it if it is the open one.
+#[tauri::command(async)]
+fn delete_thread(app: tauri::AppHandle, state: State<App>, id: String) -> Reply<()> {
+    let _one = state.changing.lock().unwrap();
+    let p = places(&app).map_err(text)?;
+    if state.talk.lock().unwrap().thread.id == id {
+        {
+            let mut talk = state.talk.lock().unwrap();
+            talk.opened += 1; // A late answer must not save it again.
+            talk.thread = Thread::default();
+        }
+        close_chat(&state);
+    }
+    threads::delete(&p.threads, &id).map_err(text)
+}
+
+/// Writes a thread as Markdown to a place the user picked.
+#[tauri::command(async)]
+fn export_thread(app: tauri::AppHandle, id: String, path: PathBuf) -> Reply<()> {
+    let t = threads::read(&places(&app).map_err(text)?.threads, &id).map_err(text)?;
+    std::fs::write(path, t.as_markdown()).map_err(text)
 }
 
 /// Returns true once the model is here, and false if the user stopped it.
@@ -408,7 +518,7 @@ fn main() {
         .plugin(tauri_plugin_dialog::init())
         .manage(App::default())
         .invoke_handler(tauri::generate_handler![
-            setup, use_model, open_thread, send, answer, stop, undo, get_model, stop_download, add_model, apple_settings
+            setup, use_model, open_thread, list_threads, read_thread, rename_thread, delete_thread, export_thread, send, answer, stop, undo, get_model, stop_download, add_model, apple_settings
         ])
         .build(tauri::generate_context!())
         .expect("could not start Kothar");
@@ -417,6 +527,9 @@ fn main() {
             // Tauri does not drop managed state on exit, so stop them here.
             let state = app.state::<App>();
             close_chat(&state);
+            if let Ok(p) = places(app) {
+                let _ = state.talk.lock().unwrap().thread.save(&p.threads);
+            }
             state.server.lock().unwrap().take();
         }
     });
@@ -424,12 +537,16 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
-    use super::recap;
+    use super::{recap, Turn};
 
     #[test]
     fn recap_keeps_the_newest_turns() {
-        let turns = [("old".repeat(50), "a".into()), ("new".into(), "b".into())];
-        let r = recap(&turns, 60);
+        let turn = |user: &str, reply: &str| {
+            let mut t = Turn { user: Some(user.into()), parts: vec![] };
+            t.add_text(reply);
+            t
+        };
+        let r = recap(&[turn(&"old".repeat(50), "a"), turn("new", "b")], 60);
         assert!(r.contains("User: new\nAssistant: b") && !r.contains("old"));
         assert_eq!(recap(&[], 60), "");
     }

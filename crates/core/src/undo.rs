@@ -1,26 +1,74 @@
 //! Copies of files taken just before an approved change, so a turn can be
-//! reversed. Kept in memory for now: closing the app forgets them.
+//! reversed, also after the app was closed.
 
 use anyhow::Result;
+use sha2::{Digest, Sha256};
 use std::path::PathBuf;
 
+/// The files of the last turn that changed something, kept in a folder.
 #[derive(Default)]
 pub struct Undo {
-    saved: Vec<(PathBuf, Option<Vec<u8>>)>,
+    dir: PathBuf,
+    saved: Vec<Saved>,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct Saved {
+    path: PathBuf,
+    /// The copy, by its name in the folder. `None` if there was no file.
+    copy: Option<String>,
+    /// How Kothar left the file. `None` until the turn is over.
+    left: Option<String>,
+}
+
+#[derive(Debug, PartialEq, serde::Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum Restored {
+    Done { files: usize },
+    /// Nothing was put back, because these files were changed after the turn.
+    Changed { files: Vec<PathBuf> },
 }
 
 impl Undo {
+    /// With what is still there from an earlier run.
+    pub fn open(dir: PathBuf) -> Self {
+        let list = std::fs::read(dir.join("files.json")).ok();
+        let saved = list.and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+        Self { dir, saved }
+    }
+
+    pub fn clear(&mut self) {
+        self.saved.clear();
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+
     pub fn save(&mut self, path: PathBuf) -> Result<()> {
-        if self.saved.iter().any(|(p, _)| *p == path) {
+        if self.saved.iter().any(|s| s.path == path) {
             return Ok(()); // The first copy is the state before the turn.
         }
-        let before = match std::fs::read(&path) {
-            Ok(b) => Some(b),
+        std::fs::create_dir_all(&self.dir)?;
+        let name = self.saved.len().to_string();
+        let copy = match std::fs::read(&path) {
+            Ok(bytes) => {
+                std::fs::write(self.dir.join(&name), bytes)?;
+                Some(name)
+            }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
             Err(e) => return Err(e.into()),
         };
-        self.saved.push((path, before));
-        Ok(())
+        self.saved.push(Saved { path, copy, left: None });
+        self.write()
+    }
+
+    /// Notes how the files are now, to see later if someone else changed them.
+    pub fn turn_ended(&mut self) -> Result<()> {
+        if self.saved.is_empty() {
+            return Ok(());
+        }
+        for s in &mut self.saved {
+            s.left = Some(mark(&s.path));
+        }
+        self.write()
     }
 
     pub fn len(&self) -> usize {
@@ -31,23 +79,75 @@ impl Undo {
         self.saved.is_empty()
     }
 
-    /// Puts every saved file back. Files that did not exist are removed.
-    pub fn restore(&mut self) -> Result<usize> {
-        let n = self.saved.len();
+    /// Puts every saved file back. Files that did not exist are removed. It
+    /// does nothing if that would lose later work, unless `anyway`.
+    pub fn restore(&mut self, anyway: bool) -> Result<Restored> {
+        let changed: Vec<_> =
+            self.saved.iter().filter(|s| s.left.as_ref() != Some(&mark(&s.path))).map(|s| s.path.clone()).collect();
+        if !anyway && !changed.is_empty() {
+            return Ok(Restored::Changed { files: changed });
+        }
+        let files = self.saved.len();
         // Forget a copy only once its file is back, so a failure can be retried.
-        while let Some((path, before)) = self.saved.last() {
-            match before {
-                Some(bytes) => {
-                    if let Some(dir) = path.parent() {
+        while let Some(s) = self.saved.last() {
+            match &s.copy {
+                Some(name) => {
+                    let bytes = std::fs::read(self.dir.join(name))?;
+                    if let Some(dir) = s.path.parent() {
                         std::fs::create_dir_all(dir)?;
                     }
-                    std::fs::write(path, bytes)?;
+                    std::fs::write(&s.path, bytes)?;
                 }
-                None if path.is_file() => std::fs::remove_file(path)?,
+                None if s.path.is_file() => std::fs::remove_file(&s.path)?,
                 None => {}
             }
             self.saved.pop();
+            self.write()?;
         }
-        Ok(n)
+        self.clear();
+        Ok(Restored::Done { files })
+    }
+
+    fn write(&self) -> Result<()> {
+        // Next to it first, so a crash cannot leave half a list.
+        let new = self.dir.join("files.json.new");
+        std::fs::write(&new, serde_json::to_vec(&self.saved)?)?;
+        Ok(std::fs::rename(new, self.dir.join("files.json"))?)
+    }
+}
+
+/// What tells one content of a file from another.
+fn mark(path: &PathBuf) -> String {
+    match std::fs::read(path) {
+        Ok(bytes) => Sha256::digest(&bytes).iter().map(|b| format!("{b:02x}")).collect(),
+        Err(_) => "no file".into(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn puts_files_back_after_a_restart() {
+        let t = tempfile::tempdir().unwrap();
+        let (dir, a, b) = (t.path().join("undo"), t.path().join("a.txt"), t.path().join("b.txt"));
+        std::fs::write(&a, "old").unwrap();
+        let mut u = Undo::open(dir.clone());
+        u.save(a.clone()).unwrap();
+        u.save(b.clone()).unwrap();
+        std::fs::write(&a, "new").unwrap();
+        std::fs::write(&b, "made").unwrap();
+        u.turn_ended().unwrap();
+
+        let mut u = Undo::open(dir.clone());
+        assert_eq!(u.len(), 2);
+        std::fs::write(&a, "mine").unwrap(); // The user worked on it since.
+        assert_eq!(u.restore(false).unwrap(), Restored::Changed { files: vec![a.clone()] });
+        assert!(b.exists());
+        std::fs::write(&a, "new").unwrap();
+        assert_eq!(u.restore(false).unwrap(), Restored::Done { files: 2 });
+        assert_eq!(std::fs::read_to_string(&a).unwrap(), "old");
+        assert!(!b.exists() && !dir.exists() && Undo::open(dir).is_empty());
     }
 }
