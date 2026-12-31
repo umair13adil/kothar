@@ -384,7 +384,7 @@ fn all_papers(root: &Path, question: &str) -> Option<String> {
         out += &format!("\nALREADY PAID, so nothing is left to pay for these:\n{paid}");
     }
     if !unread.is_empty() {
-        out += &format!("\nThese could not be read. Name them at the end of your answer, with the reason:\n{unread}");
+        out += &format!("\nThese could not be read. You do not know what is in them, so never say that everything else is paid. Name them at the end of your answer, with the reason:\n{unread}");
     }
     if !left.is_empty() {
         out += &format!("There was no room for these. Say that you did not look at them: {}\n", left.join(", "));
