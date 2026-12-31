@@ -6,6 +6,7 @@
 //! recorded an approval for that exact change, and each approval works once.
 //! If the file changed after the user looked, the approval no longer fits.
 
+use crate::guard::Order;
 use crate::tools::Change;
 use anyhow::Result;
 use serde_json::Value;
@@ -22,7 +23,9 @@ impl Approvals {
     pub fn fresh(dir: PathBuf) -> Result<Self> {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir)?;
-        Ok(Self(dir))
+        let new = Self(dir);
+        let _ = std::fs::remove_file(new.alarms_file());
+        Ok(new)
     }
 
     pub fn record(&self, tool: &str, args: &Value, changes: &[Change]) -> Result<()> {
@@ -49,6 +52,24 @@ impl Approvals {
         let why = std::fs::read_to_string(&file).ok()?;
         let _ = std::fs::remove_file(file);
         Some(why)
+    }
+
+    /// Next to the folder, because a refusal empties that.
+    fn alarms_file(&self) -> PathBuf {
+        self.0.with_extension("orders")
+    }
+
+    /// The tools read something that gives orders to an AI. This is written
+    /// before the model gets its answer, so the next question knows of it.
+    pub fn alarm(&self, orders: &[Order]) -> Result<()> {
+        let mut all = self.alarms();
+        all.extend(orders.iter().filter(|o| !all.contains(o)).cloned().collect::<Vec<_>>());
+        std::fs::write(self.alarms_file(), serde_json::to_vec(&all)?)?;
+        Ok(())
+    }
+
+    pub fn alarms(&self) -> Vec<Order> {
+        std::fs::read(self.alarms_file()).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
     }
 
     fn file(&self, tool: &str, args: &Value, changes: &[Change]) -> Result<PathBuf> {

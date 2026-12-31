@@ -273,11 +273,12 @@ async function lookAt(from) {
   $("skill-look").disabled = true;
   say(el("p", "muted", "Reading the skill…"));
   try {
-    const { skill: s, others } = await invoke("look_at_skill", { from });
+    const { skill: s, others, doubt } = await invoke("look_at_skill", { from });
     const box = el("div", "found");
     box.append(el("h3", "", s.title), el("p", "", s.about), touches(s));
     const extra = others ? `${others === 1 ? "1 other file comes" : `${others} other files come`} with it. ` : "";
     box.append(el("p", "muted", `${extra}Kothar uses only the instructions. If the skill needs programs of its own, those are left out.`));
+    if (doubt) box.append(el("p", "wrong", `Careful: this skill has a line that could turn the model against you: "${doubt}". Add it only if you know who wrote it.`));
     const text = el("pre", "", s.text);
     text.tabIndex = 0;
     text.setAttribute("aria-label", "What it tells the model");

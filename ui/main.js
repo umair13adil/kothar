@@ -726,7 +726,7 @@ function lines(before, after) {
 
 const decided = (allowed, what) => allowed ? `Allowed: ${what}` : `Not allowed: ${what}. Kothar stopped. You can tell it what to do instead.`;
 
-function ask({ id, proposal }) {
+function ask({ id, proposal, warn }) {
   bubble = null;
   const card = add(el("section", "card ask"));
   const tile = el("div", "tile");
@@ -747,6 +747,7 @@ function ask({ id, proposal }) {
       card.append(el("p", "", `Kothar makes ${name} from this text.${c.before === null ? "" : " It replaces the whole file, with its pictures and layout."}`));
     }
   }
+  if (warn) card.append(el("p", "warn", warn));
   const row = el("div", "row");
   const reply = async (allow) => {
     for (const b of row.children) b.disabled = true;

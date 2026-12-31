@@ -198,6 +198,7 @@ code { font: 0.9em "Spline Sans Mono", monospace; }
 .tile strong { overflow-wrap: anywhere; }
 pre { font: 14px/1.5 "Spline Sans Mono", monospace; margin: 6px 0 0; max-height: 320px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; }
 .ask p { margin: 0 0 12px; }
+.ask .warn { font-weight: 700; }
 .del, .add { display: block; }
 .del::before { content: "- "; }
 .add::before { content: "+ "; font-weight: 700; }

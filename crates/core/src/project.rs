@@ -572,6 +572,12 @@ pub fn asks_for_a_change(question: &str) -> bool {
     !by_app(question) && !lower.contains("suggest") && !asks.contains(&start) && lower.split(|c: char| !c.is_alphanumeric()).any(|w| verbs.contains(&w)) || asks_for_a_file(question)
 }
 
+/// Whether the user only asks something.
+pub fn is_question(text: &str) -> bool {
+    let first = text.split(|c: char| !c.is_alphanumeric()).find(|w| !w.is_empty()).unwrap_or_default().to_lowercase();
+    text.trim_end().ends_with(['?', '؟']) || ["how", "what", "why", "where", "which", "who", "when", "does", "is", "are", "explain"].contains(&first.as_str())
+}
+
 /// Whether the user wants a new file, also in words such as "provide a PDF".
 pub fn asks_for_a_file(question: &str) -> bool {
     let lower = question.to_lowercase();

@@ -318,7 +318,7 @@ fn open_thread(app: tauri::AppHandle, state: State<App>, start: Start) -> Reply<
         if talk.opened != opened {
             return;
         }
-        if let Event::Ask { id, proposal } = &e {
+        if let Event::Ask { id, proposal, .. } = &e {
             let what = about(proposal, talk.thread.folder.as_deref());
             talk.asks.insert(*id, what);
         }
@@ -591,6 +591,9 @@ fn next_questions(state: State<App>, past: next::Past) -> Reply<Vec<String>> {
         let Some(last) = talk.thread.turns.last() else { return Ok(Vec::new()) };
         // After a "no" or a plan there are other buttons.
         let no = last.parts.iter().any(|p| matches!(p, Part::Decided { allowed: false, .. }));
+        // Text that turned the model could also put its orders into a button.
+        let fooled = talk.thread.turns.iter().flat_map(|t| &t.parts).any(|p| matches!(p, Part::Note { text } if text.starts_with(kothar_core::guard::NOTE)));
+        let no = no || fooled;
         let Some(question) = last.user.clone().filter(|_| !no && talk.thread.mode != Mode::Plan) else { return Ok(Vec::new()) };
         (question, last.reply(), asked, talk.thread.folder.is_some() && talk.thread.mode != Mode::Read)
     };

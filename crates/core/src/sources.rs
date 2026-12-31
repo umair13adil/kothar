@@ -4,7 +4,7 @@
 //! nothing is left behind when one is taken away.
 
 use crate::tools::{self, Change};
-use crate::{archive, documents, formats, logs, project};
+use crate::{archive, documents, formats, guard, logs, project};
 use anyhow::{bail, ensure, Context, Result};
 use serde_json::Value;
 use std::collections::HashMap;
@@ -53,7 +53,7 @@ impl Reach {
     }
 
     /// The source that a path from the model is in, and what comes after it.
-    fn source<'a>(&self, given: &'a str) -> Option<(&Source, &'a str)> {
+    pub(crate) fn source<'a>(&self, given: &'a str) -> Option<(&Source, &'a str)> {
         let given = given.trim_start_matches("./");
         let by_name = self.sources.iter().find_map(|s| {
             let rest = given.strip_prefix(s.name.as_str())?;
@@ -107,12 +107,6 @@ impl Reach {
             }
         }
         ensure!(self.works, NO_FOLDER);
-        let program = args["content"].as_str().and_then(|t| crate::skills::PROGRAMS.iter().find(|p| t.contains(p.0)));
-        if let Some((_, whole)) = program.filter(|_| tool == "write_file") {
-            let mut args = args.clone();
-            args["content"] = (*whole).into();
-            return tools::plan(&self.root, tool, &args);
-        }
         // The user sees and allows the file with the table in it.
         if let Some(text) = args["content"].as_str().filter(|t| tool == "write_file" && t.contains(logs::TABLE)) {
             let name = args["path"].as_str().unwrap_or_default().to_lowercase();
@@ -188,6 +182,8 @@ pub struct Sources {
     room: usize,
     seen: HashMap<String, Option<(SystemTime, u64)>>,
     held: Vec<Held>,
+    /// Lines in them that give orders to an AI, since the last look.
+    orders: Vec<guard::Order>,
 }
 
 /// The title of a part, for the map. The page looks for it too.
@@ -195,7 +191,12 @@ pub const TITLE: &str = "Context: ";
 
 impl Sources {
     pub fn new(list: Vec<Source>, room: usize) -> Self {
-        Self { list, room, seen: HashMap::new(), held: Vec::new() }
+        Self { list, room, seen: HashMap::new(), held: Vec::new(), orders: Vec::new() }
+    }
+
+    /// Orders to an AI that were found and left out.
+    pub fn orders(&mut self) -> Vec<guard::Order> {
+        std::mem::take(&mut self.orders)
     }
 
     /// The model has forgotten them, so they are given again.
@@ -248,10 +249,12 @@ impl Sources {
                     (format!("{}\n{more}", project::cut(t, most[i])), false, None)
                 }
             };
+            let (body, orders) = guard::keep_out(&body, &s.name);
             self.held.push(Held { path: s.place().to_owned(), tokens: crate::steps::tokens(&body), whole, problem });
             if self.seen.get(&s.name) == Some(&now[i]) {
                 continue;
             }
+            self.orders.extend(orders);
             let what = if s.zip.is_some() { "a zip file the user added for reading. These are the files in it" } else if s.folder { "a folder the user added for reading. These are its files" } else { "a file the user added for reading" };
             let again = if first { "" } else { ", as it is now. It changed since you saw it" };
             out.push((format!("{TITLE}{}", s.name), format!("--- {} ({what}{again}) ---\n{body}\n", s.name)));
@@ -262,7 +265,7 @@ impl Sources {
 
     /// The places in the sources that fit a question, from folders and from
     /// files that are too long to be in memory.
-    pub fn related(&self, question: &str) -> String {
+    pub fn related(&mut self, question: &str) -> String {
         let mut out = String::new();
         let mut files = Vec::new();
         for s in &self.list {
@@ -279,6 +282,8 @@ impl Sources {
         if out.is_empty() && !files.is_empty() {
             out = project::places(&files, question);
         }
+        let (out, orders) = guard::keep_out(&out, "what you added");
+        self.orders.extend(orders);
         out
     }
 }

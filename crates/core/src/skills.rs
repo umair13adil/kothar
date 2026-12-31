@@ -129,10 +129,11 @@ const GALLERY: &[&str] = &[
     include_str!("../../../skills/quote-finder/SKILL.md"),
 ];
 
-/// Programs that come with a skill of the gallery. A model writes the name
-/// into a new file, and Kothar puts the program there. The user sees it whole
-/// and allows it, as with any file.
-pub const PROGRAMS: &[(&str, &str)] = &[("[[logs script]]", include_str!("../../../skills/agent-readable-logs/logs.py"))];
+/// Programs that come with a skill of the gallery: the skill, the place in the
+/// project and the text. Kothar puts one there before the model starts, because
+/// small models write their own in its place. The user sees it whole and allows
+/// it, as with any file.
+pub const PROGRAMS: &[(&str, &str, &str)] = &[("agent-readable-logs", "scripts/logs.py", include_str!("../../../skills/agent-readable-logs/logs.py"))];
 
 /// The user's own first, then the gallery.
 pub fn all(own: &Path) -> Vec<Skill> {
@@ -258,7 +259,8 @@ fn parse(text: &str, own: bool) -> Result<Skill> {
         own,
         mine: false,
         icon: get("kothar-icon").parse().ok(),
-        text: body.into(),
+        // The user reads this before they add it, so it holds nothing unseen.
+        text: crate::guard::clean(body),
     })
 }
 
@@ -307,6 +309,9 @@ pub struct Found {
     pub skill: Skill,
     /// Other files that come with it. They are not used.
     pub others: usize,
+    /// A line that no honest skill needs, such as one that hides something
+    /// from the user.
+    pub doubt: Option<String>,
     #[serde(skip)]
     file: String,
 }
@@ -327,7 +332,7 @@ pub fn look(from: &str) -> Result<Found> {
         let others = file.parent().map_or(0, |d| crate::tools::files(d).len().saturating_sub(1));
         (text, others)
     };
-    Ok(Found { skill: parse(&file, true)?, others, file })
+    Ok(Found { skill: parse(&file, true)?, others, doubt: crate::guard::find(&file), file })
 }
 
 /// In the folder of a skill that the user wrote in Kothar.
@@ -577,7 +582,7 @@ mod tests {
         let s = get(&id);
         assert_eq!((s.title.as_str(), s.about.as_str(), s.text.as_str(), s.icon), (d.name.as_str(), "Report", d.text.as_str(), Some(77)));
         assert!(s.own && s.mine && s.access == Access::default());
-        let other = Found { skill: parse(&format!("---\nname: {id}\ndescription: x\n---\ny"), true).map(|s| Skill { id: id.clone(), ..s }).unwrap(), others: 0, file: "---\nname: a\ndescription: x\n---\ny".into() };
+        let other = Found { skill: parse(&format!("---\nname: {id}\ndescription: x\n---\ny"), true).map(|s| Skill { id: id.clone(), ..s }).unwrap(), others: 0, doubt: None, file: "---\nname: a\ndescription: x\n---\ny".into() };
         let added = add(&own, &other).unwrap();
         assert!(added != id && !get(&added).mine && get(&id).text == d.text, "one from outside never replaces it");
         remove(&own, &added).unwrap();

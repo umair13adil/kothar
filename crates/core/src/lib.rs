@@ -11,6 +11,7 @@ pub mod computer;
 pub mod documents;
 pub mod download;
 pub mod formats;
+pub mod guard;
 pub mod helper;
 pub mod install;
 pub mod library;
