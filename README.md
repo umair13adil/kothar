@@ -1,4 +1,4 @@
-# Kothar
+# Kothar - Local AI Agent
 
 ### BYOA, on your own machine.
 
