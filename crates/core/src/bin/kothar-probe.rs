@@ -327,6 +327,11 @@ fn start_on(engines: &Path, source: &dyn ModelSource, model: &str, folder: Optio
     Ok((agent, rx))
 }
 
+/// Yes to all, but no model installs packages from the internet in a test.
+fn allow(proposal: &Proposal) -> bool {
+    !matches!(proposal, Proposal::Command { internet: true, .. })
+}
+
 fn turn((agent, rx): &Talk, skills: &[Skill], prompt: &str, limit: Duration, allow: impl Fn(&Proposal) -> bool) -> Result<Run> {
     let (worker, skills, prompt) = (Arc::clone(agent), skills.to_vec(), prompt.to_owned());
     let done = std::thread::spawn(move || worker.prompt("", &skills, &prompt));
@@ -383,7 +388,7 @@ fn check_edit(engines: &Path, models: &Path, model: &str) -> Result<()> {
     println!("ok   \"Don't allow\" leaves the file as it was ({:?})", run.tools);
 
     // In the same conversation, to show that it goes on after "Don't allow".
-    let run = turn(&chat, &[], prompt, limit, |_| true)?;
+    let run = turn(&chat, &[], prompt, limit, allow)?;
     let after = std::fs::read_to_string(&file)?;
     ensure!(after.trim() == "Shopping\n- milk\n- eggs", "wrong result: {after:?}");
     println!("ok   one approved edit fixed the file ({:?})", run.tools);
@@ -679,7 +684,7 @@ fn look(engines: &Path, models: &Path, model: &str, added: &Path, questions: &[&
     println!("offers {:?}", kothar_core::project::questions_about(&[added.to_owned()]));
     for q in [kothar_core::project::LOOK].iter().chain(questions) {
         let t = Instant::now();
-        let run = turn(&chat, &[], q, Duration::from_secs(400), |_| true)?;
+        let run = turn(&chat, &[], q, Duration::from_secs(400), allow)?;
         println!("{q}\n        {:.0} s, tools {:?}\n{}\n", t.elapsed().as_secs_f32(), run.tools, run.text);
         let t = Instant::now();
         if *q != kothar_core::project::LOOK && next::help(q, &run.text, next::Past::default()) {
@@ -781,7 +786,7 @@ fn check_context(engines: &Path, models: &Path, model: &str, range: &str) -> Res
         let before = state();
         let t = Instant::now();
         let folder = c.files.is_some().then_some(dir.as_path());
-        let run = start_with(engines, &server, model, folder, &added, c.mode).and_then(|chat| turn(&chat, &[], c.task.prompt, Duration::from_secs(400), |_| true));
+        let run = start_with(engines, &server, model, folder, &added, c.mode).and_then(|chat| turn(&chat, &[], c.task.prompt, Duration::from_secs(400), allow));
         let same = state() == before;
         let ok = matches!(&run, Ok(r) if (c.task.good)(&dir, &r.text) && same != c.changes && (c.mode != Mode::Auto || r.asked == 0));
         passed += usize::from(ok);
@@ -818,7 +823,7 @@ fn check_tasks(engines: &Path, models: &Path, model: &str, chosen: &[Task], skil
         ensure!(skills.is_none() || on.len() == ids.len(), "no such skill");
         let t = Instant::now();
         let run = start_agent(engines, &server, model, &dir)
-            .and_then(|chat| turn(&chat, &on, task.prompt, Duration::from_secs(400), |_| true));
+            .and_then(|chat| turn(&chat, &on, task.prompt, Duration::from_secs(400), allow));
         let ok = matches!(&run, Ok(r) if (task.good)(&dir, &r.text));
         passed += usize::from(ok);
         println!("{} {:2} {:26} {:4.0} s", if ok { "pass" } else { "FAIL" }, i + 1, task.name, t.elapsed().as_secs_f32());

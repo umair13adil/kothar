@@ -6,7 +6,9 @@
 //! for an install of packages.
 
 use anyhow::{bail, Result};
+use mxc_sdk::v1::configs::SeatbeltConfig;
 use mxc_sdk::v1::{
+    Containment,
     self, ContainerRequest, FilesystemPolicy, NetworkAction, NetworkEgressPolicy,
     NetworkIngressPolicy, NetworkPolicy, UiPolicy, WaitResult,
 };
@@ -57,7 +59,17 @@ fn start(folder: &Path, command: &str, timeout_secs: u32, internet: bool) -> Res
     }
     readonly.extend(tools.read.iter().map(|p| p.to_string_lossy().into_owned()));
 
+    let containment = if internet && cfg!(target_os = "macos") {
+        // pip has macOS check the website's certificate, and that is this
+        // service. The keychain stays closed.
+        let mut seatbelt = SeatbeltConfig::default();
+        seatbelt.extra_mach_lookups = vec!["com.apple.trustd.agent".into()];
+        Containment::Seatbelt(seatbelt)
+    } else {
+        Containment::default()
+    };
     let request = ContainerRequest {
+        containment,
         filesystem: Some(FilesystemPolicy {
             readwrite_paths: vec![folder.clone(), tmp_text],
             readonly_paths: readonly,

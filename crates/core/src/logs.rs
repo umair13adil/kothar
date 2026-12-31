@@ -344,6 +344,11 @@ impl Found {
             if p.first.len() > p.says.len() + 60 {
                 out += &format!("- First one in full: {}\n", p.first);
             }
+            if i < 3 && !p.is_note() {
+                // Said for each problem, or a small model takes the place from the next one.
+                let code: Vec<&str> = p.first.split("at ").skip(1).filter_map(|t| t.split('(').nth(1)?.split(')').next()).filter(|t| t.contains(':') && !t.contains(' ')).take(3).collect();
+                out += &if code.is_empty() { "- Place in the code: the logs do not name one.\n".into() } else { format!("- Place in the code: {}\n", code.join(", called from ")) };
+            }
             if i < 3 && !p.is_note() && !p.before.is_empty() {
                 out += &format!("- Lines right before the first one: {}\n", p.before.join("\n    "));
             }

@@ -306,6 +306,8 @@ fn missing(text: &str) -> String {
     let python = text.split("No module named ").nth(1).map(|n| n.trim_start_matches(['\'', '"']).split(['\'', '"', '\n', ';', '.']).next().unwrap_or_default().to_owned());
     let line = match python {
         Some(m) if !m.is_empty() => format!("The Python package for \"{m}\" is not installed"),
+        // pip then also says that there is no such version.
+        _ if ["SSLError", "ssl certificate", "CERTIFICATE_VERIFY_FAILED", "UNABLE_TO_GET_ISSUER"].iter().any(|w| text.contains(w)) => "The website's certificate could not be checked, so nothing was installed".into(),
         _ if ["Could not find a version that satisfies", "getaddrinfo", "ENOTFOUND", "No matching distribution", "Failed to establish a new connection", "Could not resolve host"].iter().any(|w| text.contains(w)) => "The command wanted the internet".into(),
         _ => return String::new(),
     };

@@ -447,7 +447,9 @@ impl Agent {
             }
             // "Where is the report?" does not end the topic.
             let aside = by_app || self.made_so_far(asked).is_some();
-            self.on_logs.store(found.is_some() || aside && before, Ordering::Relaxed);
+            // The app's own overview of added logs opens it.
+            let opens = by_app && !reach.logs().is_empty();
+            self.on_logs.store(found.is_some() || opens || aside && before, Ordering::Relaxed);
             if by_app || found.is_some() { String::new() } else { sources.related(about) }
         };
         let mut given: Vec<_> = (!earlier.is_empty()).then(|| ("Earlier in this thread".into(), earlier.into())).into_iter().collect();
@@ -522,9 +524,9 @@ impl Agent {
                  The content is Markdown: a title, then a summary of three to six sentences with the causes, the counts and the times, and then a line with only [[log table]]. \
                  The app puts the full list with every date, time, file and line in that place, so do not write the list yourself. In your answer to the user, name the file and the main cause, and do not mention [[log table]].)"
             } else if crate::logs::wants_more(asked) {
-                "\n\n(Added by the app: the last answer was not detailed enough, so do not repeat it. Take only the real errors, and give each one its own part with: every time from the list above, \
-                 the first line quoted, the place in the code if it is there, what the lines right before it show, why it happened, and the exact change that repairs it. \
-                 Say what is certain, and what is only likely. Do not connect problems with different causes.)"
+                "\n\n(Added by the app: the last answer was not detailed enough, so do not repeat it. Take only the real errors, the three most important at most, and give each one its own short part. Begin each part with how often it came and all its times, copied from \"When\". \
+                 Then its message quoted, the place in the code as given for that problem, what the lines right before it show, why it happened, and the exact change that repairs it. \
+                 Say what is certain, and what is only likely. Do not connect problems with different causes. Stop after the last part.)"
             } else {
                 "\n\n(Added by the app: answer exactly this question now, from the problems above. Do not say again what the user added. Go through the problems one by one, the most \
                  important first: what happened, how often, at which times, and the cause. Give the numbers, times and file names as they are above. \
