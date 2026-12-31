@@ -11,6 +11,7 @@ pub mod helper;
 pub mod library;
 pub mod llama;
 pub mod policy;
+pub mod project;
 pub mod process;
 pub mod sandbox;
 pub mod source;

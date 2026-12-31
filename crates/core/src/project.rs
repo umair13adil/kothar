@@ -1,0 +1,443 @@
+//! What a model should know about a project before the first question.
+//!
+//! A large model in the cloud finds this out by itself. A small one often
+//! does not look at all, or lists the files and guesses. So Kothar looks first
+//! and puts a short overview in front of the conversation.
+
+use crate::tools;
+use std::collections::BTreeMap;
+use std::path::Path;
+
+/// About 2,500 tokens. Everything here is read before the first answer.
+const MAX_CHARS: usize = 10_000;
+const MAX_OUTLINE: usize = 70;
+
+/// Written for agents by the people of the project. The first one found counts.
+const RULES: &[&str] = &["AGENTS.md", "CLAUDE.md", ".github/copilot-instructions.md", "GEMINI.md"];
+const MANIFESTS: &[&str] = &[
+    "package.json", "cargo.toml", "pyproject.toml", "go.mod", "package.swift", "pubspec.yaml", "composer.json",
+    "gemfile", "project.yml", "requirements.txt", "build.gradle.kts", "build.gradle", "pom.xml",
+];
+const LANGUAGES: &[(&str, &str)] = &[
+    ("swift", "Swift"), ("rs", "Rust"), ("py", "Python"), ("ts", "TypeScript"), ("tsx", "TypeScript"),
+    ("js", "JavaScript"), ("jsx", "JavaScript"), ("kt", "Kotlin"), ("java", "Java"), ("go", "Go"), ("dart", "Dart"),
+    ("cs", "C#"), ("cpp", "C++"), ("cc", "C++"), ("c", "C"), ("h", "C"), ("m", "Objective-C"), ("rb", "Ruby"),
+    ("php", "PHP"), ("vue", "Vue"), ("svelte", "Svelte"), ("html", "HTML"), ("css", "CSS"), ("sql", "SQL"), ("sh", "Shell"),
+];
+
+/// One of the skills that come with Kothar for getting to know a folder. They
+/// are in `skills/`, so that anyone can improve them without writing Rust.
+pub struct Skill {
+    pub name: &'static str,
+    /// What the model should mind in such a folder.
+    pub advice: &'static str,
+    /// What to offer the user to ask.
+    pub questions: Vec<&'static str>,
+}
+
+/// Asked by the app when a folder is opened, so that the user need not.
+pub const INTRODUCE: &str = "In two short sentences: what is this folder, and what is it for? \
+    Use only the overview. Do not open files, name files or folders, or offer help.";
+
+fn skill(text: &'static str) -> Skill {
+    let (head, body) = text.trim_start_matches("---").split_once("---").expect("front matter");
+    let (advice, questions) = body.split_once("## Questions").expect("questions");
+    Skill {
+        name: head.lines().find_map(|l| l.strip_prefix("name: ")).expect("a name").trim(),
+        advice: advice.trim(),
+        questions: questions.lines().filter_map(|l| l.strip_prefix("- ")).map(str::trim).collect(),
+    }
+}
+
+/// The skill that suits a folder, by the kinds of files in it. `None` if it is
+/// empty.
+pub fn skill_for(root: &Path) -> Option<Skill> {
+    pick(&tools::files(root))
+}
+
+fn pick(files: &[String]) -> Option<Skill> {
+    let (mut code, mut web, mut docs, mut data, mut media) = (0, 0, 0, 0, 0);
+    for f in files {
+        let ext = f.rsplit_once('.').map_or(String::new(), |x| x.1.to_lowercase());
+        match ext.as_str() {
+            "html" | "css" => web += 1,
+            "md" | "txt" | "rst" | "rtf" | "doc" | "docx" | "pdf" | "odt" | "pages" => docs += 1,
+            "csv" | "tsv" | "xls" | "xlsx" | "numbers" | "jsonl" | "parquet" => data += 1,
+            "jpg" | "jpeg" | "png" | "heic" | "gif" | "webp" | "raw" | "mov" | "mp4" | "mp3" | "wav" | "m4a" => media += 1,
+            e if LANGUAGES.iter().any(|(x, _)| *x == e) => code += 1,
+            _ => {}
+        }
+    }
+    let project = files.iter().any(|f| MANIFESTS.contains(&f.to_lowercase().as_str()) || f.contains(".xcodeproj/"));
+    let half = files.len().div_ceil(2);
+    Some(skill(if files.is_empty() {
+        return None;
+    } else if web > 0 && !project && web + code + media >= half && web >= code {
+        include_str!("../../../skills/folder-website/SKILL.md")
+    } else if project || code >= 5 || code * 4 >= files.len() {
+        include_str!("../../../skills/folder-code/SKILL.md")
+    } else if data >= half {
+        include_str!("../../../skills/folder-data/SKILL.md")
+    } else if docs >= half {
+        include_str!("../../../skills/folder-documents/SKILL.md")
+    } else if media >= half {
+        include_str!("../../../skills/folder-photos/SKILL.md")
+    } else {
+        include_str!("../../../skills/folder-mixed/SKILL.md")
+    }))
+}
+
+/// The overview, or nothing for an empty folder. `root` as from
+/// [`tools::canonical_root`].
+pub fn overview(root: &Path) -> String {
+    let files = tools::files(root);
+    if files.is_empty() {
+        return String::new();
+    }
+    let mut out = format!("Name: {}\n", root.file_name().unwrap_or_default().to_string_lossy());
+    let used = languages(&files);
+    if !used.is_empty() {
+        out += &format!("Languages: {used}\n");
+    }
+    let skill = pick(&files).expect("there are files");
+    out += &format!("\nFolders and files:\n{}\n", outline(&files));
+
+    let read = |name: &str, max: usize| -> Option<String> {
+        let text = std::fs::read_to_string(tools::inside(root, name).ok()?).ok()?;
+        let text = text.trim();
+        (!text.is_empty()).then(|| cut(text, max))
+    };
+    let mut add = |name: &str, max: usize| {
+        let left = MAX_CHARS.saturating_sub(out.len());
+        if left < 300 {
+            return;
+        }
+        if let Some(text) = read(name, max.min(left)) {
+            out += &format!("\n--- {name} ---\n{text}\n");
+        }
+    };
+    if let Some(name) = RULES.iter().find(|n| files.iter().any(|f| f == *n)) {
+        add(name, 3_000);
+    }
+    for name in documents(&files) {
+        add(name, 3_500);
+    }
+    for name in files.iter().filter(|f| MANIFESTS.contains(&f.to_lowercase().as_str())).take(2) {
+        add(name, 900);
+    }
+    if skill.name == "folder-code" {
+        if let Some(name) = entry(&files) {
+            add(name, 1_500);
+        }
+    } else {
+        // The start of each file says what it is: a title, or the columns.
+        let known = [".md", ".txt", ".rst", ".csv", ".tsv", ".jsonl", ".html"];
+        let some: Vec<_> = files.iter().filter(|f| known.iter().any(|e| f.to_lowercase().ends_with(e))).take(20).collect();
+        for name in &some {
+            add(name, 6_000 / some.len().max(4));
+        }
+        let closed = files.iter().filter(|f| [".pdf", ".docx", ".xlsx", ".pages", ".numbers"].iter().any(|e| f.to_lowercase().ends_with(e))).count();
+        if closed > 0 {
+            out += &format!("\nYou cannot open {closed} of the files, because they are PDF or Office files. You know only their names. Say so if it matters.\n");
+        }
+    }
+    out += &format!("\nHow to work in a folder like this:\n{}\n", skill.advice);
+    out
+}
+
+const MAX_PLACES: usize = 4;
+const WINDOW: usize = 14;
+/// To find a mistake, a model needs more of the code than to explain it.
+const DEEP: &[&str] = &["bug", "bugs", "review", "mistake", "wrong", "broken", "crash", "improve", "refactor", "fails"];
+const DEEP_WINDOW: usize = 150;
+/// Words that say nothing about what to look for.
+const COMMON: &[&str] = &[
+    "about", "after", "again", "also", "and", "any", "app", "application", "are", "because", "been", "before", "being", "bug", "bugs", "but",
+    "can", "change", "code", "could", "describe", "does", "doing", "each", "exactly", "explain", "file", "files", "find", "fix",
+    "folder", "for", "from", "give", "has", "have", "help", "here", "how", "into", "its", "just", "know", "like", "make",
+    "many", "more", "most", "much", "need", "not", "one", "only", "out", "over", "please", "project", "read", "review", "should",
+    "show", "some", "suggest", "tell", "than", "that", "the", "their", "them", "then", "there", "these", "they", "thing", "this",
+    "use", "used", "using", "want", "was", "were", "what", "when", "where", "which", "who", "why", "will", "with", "work",
+    "works", "would", "you", "your",
+];
+
+/// The places in the project that have most to do with a question, so that the
+/// model starts from the code and not from a guess. Empty if nothing stands out.
+pub fn related(root: &Path, question: &str) -> String {
+    let words = keywords(question);
+    let lower = question.to_lowercase();
+    let deep = lower.split(|c: char| !c.is_alphanumeric()).any(|w| DEEP.contains(&w));
+    let (window, most) = if deep { (DEEP_WINDOW, 2) } else { (WINDOW, MAX_PLACES) };
+    if question == INTRODUCE || (words.is_empty() && !deep) {
+        return String::new();
+    }
+    if words.is_empty() {
+        return where_it_starts(root, window);
+    }
+    let mut left = 30_000_000u64; // Bytes to look through at most, to stay quick.
+    let mut files = Vec::new();
+    for name in tools::files(root) {
+        let lower = name.to_lowercase();
+        if lower.ends_with(".lock") || lower.contains("package-lock") || lower.ends_with(".svg") || lower.contains(".min.") {
+            continue;
+        }
+        let path = root.join(&name);
+        let size = path.metadata().map_or(u64::MAX, |m| m.len());
+        if size > 400_000 || size > left {
+            continue;
+        }
+        left -= size;
+        let Ok(text) = std::fs::read_to_string(path) else { continue };
+        files.push((name, text.to_lowercase(), text));
+    }
+    // A word that is in few files says more than one that is everywhere.
+    let weight: Vec<f64> = words
+        .iter()
+        .map(|w| {
+            let n = files.iter().filter(|f| f.1.contains(w.as_str()) || f.0.to_lowercase().contains(w.as_str())).count();
+            if n == 0 { 0.0 } else { (1.0 + files.len() as f64 / n as f64).ln() }
+        })
+        .collect();
+    let enough = weight.iter().cloned().fold(0.0, f64::max) * 0.9;
+    let mut places = Vec::new();
+    for (name, lower, text) in &files {
+        let in_name = name.to_lowercase();
+        let named: f64 = words.iter().zip(&weight).filter(|(w, _)| in_name.contains(w.as_str())).map(|x| x.1).sum();
+        let lines: Vec<&str> = lower.lines().collect();
+        // The stretch of lines with most of the words in it.
+        let mut best = (0.0, 0);
+        for start in (0..lines.len()).step_by(WINDOW / 2) {
+            let part = &lines[start..lines.len().min(start + WINDOW)];
+            let score: f64 = words
+                .iter()
+                .zip(&weight)
+                .map(|(w, k)| k * (part.iter().filter(|l| l.contains(w.as_str())).count() as f64).min(3.0).sqrt())
+                .sum();
+            if score > best.0 {
+                best = (score, start);
+            }
+        }
+        let prose = [".md", ".txt", ".json", ".html", ".css", ".xcstrings", ".strings", ".pbxproj"].iter().any(|e| in_name.ends_with(e));
+        let found = best.0 + named;
+        let score = found * if prose { 0.6 } else { 1.0 };
+        if found > enough {
+            places.push((score, name, best.1, text));
+        }
+    }
+    places.sort_by(|a, b| b.0.total_cmp(&a.0));
+    let top = places.first().map_or(0.0, |p| p.0);
+    let mut out = String::new();
+    for (_, name, start, text) in places.iter().take_while(|p| p.0 > top * 0.5).take(most) {
+        let part: Vec<String> = text.lines().skip(start.saturating_sub((window - WINDOW) / 4)).take(window).map(|l| l.chars().take(160).collect()).collect();
+        out += &format!("--- {name}, from line {} ---\n{}\n", start.saturating_sub((window - WINDOW) / 4) + 1, part.join("\n"));
+    }
+    out
+}
+
+/// For "find a bug" without a hint where: the file where the program starts,
+/// and the largest one of a size that a small model can still take in.
+fn where_it_starts(root: &Path, window: usize) -> String {
+    let files = tools::files(root);
+    let size = |f: &str| root.join(f).metadata().map_or(0, |m| m.len());
+    let first = entry(&files);
+    let mut count = BTreeMap::<&str, usize>::new();
+    for ext in files.iter().filter_map(|f| Some(f.rsplit_once('.')?.1)) {
+        if LANGUAGES.iter().any(|(e, _)| *e == ext) {
+            *count.entry(ext).or_default() += 1;
+        }
+    }
+    let ext = count.into_iter().max_by_key(|x| x.1).map_or("", |x| x.0);
+    let largest = files
+        .iter()
+        .filter(|f| Some(f.as_str()) != first && !ext.is_empty() && f.ends_with(&format!(".{ext}")) && size(f) < 8_000)
+        .max_by_key(|f| size(f));
+    let mut out = String::new();
+    for name in first.into_iter().chain(largest.map(String::as_str)) {
+        let Ok(text) = std::fs::read_to_string(root.join(name)) else { continue };
+        let part: Vec<String> = text.lines().take(window).map(|l| l.chars().take(160).collect()).collect();
+        out += &format!("--- {name}, from line 1 ---\n{}\n", part.join("\n"));
+    }
+    out
+}
+
+fn keywords(question: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for w in question.split(|c: char| !c.is_alphanumeric() && c != '_') {
+        let mut w = w.to_lowercase();
+        if w.chars().count() < 3 || COMMON.contains(&w.as_str()) {
+            continue;
+        }
+        // "decides" and "deciding" should find "decide" and "decision" lines.
+        for end in ["ing", "ies", "ed", "es", "s", "e"] {
+            if w.len() > end.len() + 3 && w.is_ascii() && w.ends_with(end) {
+                w.truncate(w.len() - end.len());
+                break;
+            }
+        }
+        if !out.contains(&w) {
+            out.push(w);
+        }
+    }
+    out.truncate(12);
+    out
+}
+
+/// The README, or without one the documents that most likely say what this is.
+fn documents(files: &[String]) -> Vec<&str> {
+    let depth = |f: &str| f.matches('/').count();
+    let mut found: Vec<_> = files
+        .iter()
+        .filter_map(|f| {
+            let lower = f.to_lowercase();
+            let name = lower.rsplit('/').next()?;
+            if !(name.ends_with(".md") || name.ends_with(".txt") || name.ends_with(".rst") || name == "readme") {
+                return None;
+            }
+            let words = ["readme", "overview", "about", "prd", "spec", "product", "architecture", "design", "plan"];
+            let rank = words.iter().position(|w| name.contains(w))?;
+            (depth(f) <= 1).then_some((depth(f), rank, f.as_str()))
+        })
+        .collect();
+    found.sort();
+    let one = found.first().is_some_and(|f| f.0 == 0 && f.1 == 0);
+    found.into_iter().map(|f| f.2).take(if one { 1 } else { 2 }).collect()
+}
+
+/// Where the program starts.
+fn entry(files: &[String]) -> Option<&str> {
+    let is = |f: &str| {
+        let name = f.rsplit('/').next().unwrap_or(f);
+        let (stem, ext) = name.rsplit_once('.').unwrap_or((name, ""));
+        let code = LANGUAGES.iter().any(|(e, _)| *e == ext) && !["html", "css", "sql", "sh", "h"].contains(&ext);
+        code && (["main", "index", "app", "server", "cli", "lib", "manage"].contains(&stem.to_lowercase().as_str())
+            || (ext == "swift" && stem.ends_with("App")))
+    };
+    files.iter().filter(|f| is(f)).min_by_key(|f| f.matches('/').count()).map(String::as_str)
+}
+
+fn languages(files: &[String]) -> String {
+    let mut count = BTreeMap::<&str, usize>::new();
+    for f in files {
+        let ext = f.rsplit_once('.').map_or("", |x| x.1);
+        if let Some((_, name)) = LANGUAGES.iter().find(|(e, _)| *e == ext) {
+            *count.entry(name).or_default() += 1;
+        }
+    }
+    let mut all: Vec<_> = count.into_iter().collect();
+    all.sort_by_key(|x| std::cmp::Reverse(x.1));
+    let top: Vec<_> = all.iter().take(4).map(|(n, c)| format!("{n} ({c} files)")).collect();
+    top.join(", ")
+}
+
+/// Files at the top, and folders two levels down with how many files they hold.
+fn outline(files: &[String]) -> String {
+    let mut lines = BTreeMap::<String, usize>::new();
+    for f in files {
+        let parts: Vec<_> = f.split('/').collect();
+        if parts.len() == 1 {
+            lines.insert(f.clone(), 0);
+        }
+        for n in 1..parts.len().min(3) {
+            *lines.entry(parts[..n].join("/") + "/").or_default() += 1;
+        }
+    }
+    let more = lines.len().saturating_sub(MAX_OUTLINE);
+    let mut out: Vec<_> = lines
+        .into_iter()
+        .take(MAX_OUTLINE)
+        .map(|(name, n)| if n == 0 { name } else { format!("{name} ({n} files)") })
+        .collect();
+    if more > 0 {
+        out.push(format!("(and {more} more)"));
+    }
+    out.join("\n")
+}
+
+/// The start of a text, up to a whole line.
+fn cut(text: &str, max: usize) -> String {
+    if text.len() <= max {
+        return text.into();
+    }
+    let mut end = max;
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    let end = text[..end].rfind('\n').filter(|n| *n > max / 2).unwrap_or(end);
+    format!("{}\n(the file goes on)", &text[..end])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn project(files: &[(&str, &str)]) -> (tempfile::TempDir, String) {
+        let t = tempfile::tempdir().unwrap();
+        for (name, text) in files {
+            let p = t.path().join(name);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, text).unwrap();
+        }
+        let o = overview(&tools::canonical_root(t.path()).unwrap());
+        (t, o)
+    }
+
+    #[test]
+    fn tells_what_a_project_is() {
+        let long = "word ".repeat(4_000);
+        let (_t, o) = project(&[
+            ("README.md", "# Ledger\nAdds up invoices."),
+            ("AGENTS.md", "Use tabs."),
+            ("docs/plan.md", "Not needed next to a README."),
+            ("App/LedgerApp.swift", "@main struct LedgerApp {}"),
+            ("App/Views/Home.swift", &long),
+            (".gitignore", "secret.txt"),
+            ("secret.txt", "do not show"),
+        ]);
+        for want in ["Swift (2 files)", "App/Views/ (1 files)", "Adds up invoices.", "Use tabs.", "struct LedgerApp"] {
+            assert!(o.contains(want), "{want} is missing in {o}");
+        }
+        assert!(!o.contains("do not show") && !o.contains("Not needed") && o.len() < MAX_CHARS + 500);
+    }
+
+    #[test]
+    fn picks_a_skill_for_the_folder() {
+        let name = |files: &[&str]| pick(&files.iter().map(|f| f.to_string()).collect::<Vec<_>>()).map(|s| s.name);
+        assert_eq!(name(&["A.xcodeproj/x", "a.png", "b.png", "c.png", "d.swift"]), Some("folder-code"));
+        assert_eq!(name(&["index.html", "style.css", "main.js", "a.jpg"]), Some("folder-website"));
+        assert_eq!(name(&["package.json", "index.html", "style.css"]), Some("folder-code"));
+        assert_eq!(name(&["a.md", "b.txt", "c.pdf"]), Some("folder-documents"));
+        assert_eq!(name(&["a.csv", "b.xlsx", "notes.txt"]), Some("folder-data"));
+        assert_eq!(name(&["a.jpg", "b.heic"]), Some("folder-photos"));
+        assert_eq!(name(&["a.zip", "b.dmg", "c.pdf"]), Some("folder-mixed"));
+        assert_eq!(name(&[]), None);
+        assert_eq!(pick(&["a.jpg".into()]).unwrap().questions.len(), 3);
+        let (_t, o) = project(&[("sales.csv", "day,amount\nMon,3\n"), ("b.xlsx", "x")]);
+        assert!(o.contains("day,amount") && o.contains("cannot open 1") && o.contains("one row stands for"));
+    }
+
+    #[test]
+    fn finds_places_for_a_question() {
+        let (t, _) = project(&[
+            ("src/dates.py", "import x\n\ndef month_end(d):\n    return d\n"),
+            ("src/tax.py", "RATE = 3\n\ndef invoice_tax(total):\n    return total * RATE\n"),
+            ("src/other.py", "print('hello')\n"),
+        ]);
+        let root = tools::canonical_root(t.path()).unwrap();
+        let r = related(&root, "Where is the tax on an invoice calculated?");
+        assert!(r.starts_with("--- src/tax.py, from line 1 ---") && !r.contains("dates.py"), "{r}");
+        assert_eq!(related(&root, "What is this project about?"), "");
+        assert_eq!(related(&root, "Thanks!"), "");
+        assert_eq!(related(&root, INTRODUCE), "");
+        let (t, _) = project(&[("tests.txt", "x"), ("util.py", "def add(a, b):\n    return a - b\n")]);
+        let r = related(&tools::canonical_root(t.path()).unwrap(), "Find a bug and suggest a fix");
+        assert!(r.contains("return a - b"), "{r}");
+    }
+
+    #[test]
+    fn finds_other_documents_and_stays_short() {
+        let long = "ä".repeat(30_000);
+        let (_t, o) = project(&[("Docs/PRD.md", &long), ("Docs/notes.md", "x"), ("a.py", "1")]);
+        assert!(o.contains("--- Docs/PRD.md ---") && !o.contains("notes.md ---") && o.len() < 5_000);
+        assert_eq!(project(&[]).1, "");
+    }
+}

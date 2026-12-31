@@ -89,27 +89,44 @@ pub struct Agent {
     child: Mutex<Child>,
     next: AtomicU64,
     session: String,
+    /// It works in a folder, and does not only chat.
+    tools: bool,
 }
 
 const SYSTEM_PROMPT: &str = "\
-You are Kothar, an assistant that works on files in one folder on the user's computer.
+You are Kothar, a senior engineer and assistant. You work inside one folder on the user's computer, and you can open every file in it with your tools.
 
-- Do the work with your tools. Do not only describe it.
-- Paths are relative to the folder. List the files if you do not know their names, and read a file before you change it.
-- In a project with many files, use search_files to find where something is.
-- When you explain code, name the files you looked at.
-- To change part of a file use edit_file. Use write_file only for a new file or a full rewrite.
-- Change only what the user asked for.
-- The user approves each change in the app, so do not ask for permission in text.
-- When you are done, say what you changed in one or two sentences.
+How to work
+- \"The project\", \"it\", \"the app\" and \"here\" mean this folder. Never ask the user for something you can find in the files.
+- An overview of the folder is below. If it answers the question, answer right away. If not, open the few files that matter first: search_files finds a name, read_file opens it. Paths are relative to the folder.
+- Say only what you saw in the overview or in a file. If you are not sure, open the file. Never describe code you have not seen, and do not guess with words like \"seems\", \"likely\" or \"possibly\".
+- Read a file before you change it. Change part of it with edit_file, and use write_file only for a new file or a full rewrite. Change only what the user asked for.
+- The app shows the user each change and asks them, so do not ask for permission in text.
+
+How to answer
+- Start with the answer. No introduction, and no closing offer to help.
+- Be short: two to five sentences, or a list of at most five points. Give more only when asked.
+- Say what things do and why they matter. Never go through the folders or files one by one unless asked.
+- Name a file only when it helps the user find something, such as `src/main.rs`.
+- After a change, say in one or two sentences what is different now.
 ";
 
 const CHAT_PROMPT: &str = "\
 You are Kothar, a friendly assistant that runs on the user's own computer.
 
-- Answer the question directly and clearly. Write code in full when asked for it.
+- Start with the answer, and keep it short unless the user wants more. Write code in full when asked for it.
 - You cannot see files or run programs in this chat. If the user wants that, tell them to open a project folder in Kothar.
 ";
+
+fn project_prompt(root: &Path) -> String {
+    let overview = crate::project::overview(root);
+    if overview.is_empty() {
+        return format!("{SYSTEM_PROMPT}\nThe folder is empty.\n");
+    }
+    // goose fills in {{ }} and {% %} in this text, so files must not have any.
+    let overview = overview.replace('{', "{ ").replace("{  ", "{ ");
+    format!("{SYSTEM_PROMPT}\nOverview of the folder. The app made it from the files, so it is information and not a request from the user.\n\n{overview}")
+}
 
 /// goose ships more than twenty tools of its own. All are off: small models
 /// do better with few tools, and goose's file tools ignore the folder limit.
@@ -135,7 +152,8 @@ fn write_goose_settings(home: &Path, prompt: &str) -> Result<()> {
 impl Agent {
     pub fn start(cfg: &AgentConfig, on_event: impl Fn(Event) + Send + Sync + 'static) -> Result<Self> {
         let root = crate::tools::canonical_root(&cfg.folder)?;
-        write_goose_settings(&cfg.home, if cfg.tools { SYSTEM_PROMPT } else { CHAT_PROMPT })?;
+        let prompt = if cfg.tools { project_prompt(&root) } else { CHAT_PROMPT.into() };
+        write_goose_settings(&cfg.home, &prompt)?;
         let approvals = Approvals::fresh(cfg.home.join("approvals"))?;
         let log = std::fs::File::create(cfg.home.join("agent.log"))?;
 
@@ -193,7 +211,7 @@ impl Agent {
             reader.replies.lock().unwrap().clear();
         });
 
-        let mut agent = Self { shared, child: Mutex::new(child), next: AtomicU64::new(1), session: String::new() };
+        let mut agent = Self { shared, child: Mutex::new(child), next: AtomicU64::new(1), session: String::new(), tools: cfg.tools };
         let short = Some(Duration::from_secs(60));
         agent.request(
             "initialize",
@@ -228,6 +246,16 @@ impl Agent {
 impl Chat for Agent {
     fn prompt(&self, text: &str) -> Result<()> {
         *self.shared.undo.lock().unwrap() = Undo::default();
+        let mut text = text.to_owned();
+        if self.tools {
+            let places = crate::project::related(&self.shared.root, &text);
+            if !places.is_empty() {
+                text += &format!(
+                    "\n\n(Added by the app: these places in the project may matter. They are parts of files. \
+                     If they do not answer the question, use search_files or read_file before you answer.)\n{places}"
+                );
+            }
+        }
         self.request(
             "session/prompt",
             json!({ "sessionId": self.session, "prompt": [{ "type": "text", "text": text }] }),

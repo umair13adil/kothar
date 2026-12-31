@@ -4,6 +4,7 @@
 //!   kothar-probe server ENGINES MODELS
 //!   kothar-probe edit   ENGINES MODELS MODEL
 //!   kothar-probe tasks  ENGINES MODELS MODEL [FIRST-LAST]
+//!   kothar-probe ask    ENGINES MODELS MODEL FOLDER QUESTION...   (allows no changes)
 
 use anyhow::{bail, ensure, Context, Result};
 use kothar_core::agent::{Agent, AgentConfig, Chat as _, Event};
@@ -32,6 +33,9 @@ fn main() -> Result<()> {
         ["tasks", engines, models, model, range] => {
             let (a, b) = range.split_once('-').context("range is FIRST-LAST")?;
             check_tasks(engines.as_ref(), models.as_ref(), model, a.parse()?, b.parse()?)
+        }
+        ["ask", engines, models, model, folder, ref questions @ ..] => {
+            ask(engines.as_ref(), models.as_ref(), model, folder.as_ref(), questions)
         }
         _ => bail!("see the top of kothar-probe.rs for how to use this"),
     }
@@ -334,6 +338,19 @@ fn check_edit(engines: &Path, models: &Path, model: &str) -> Result<()> {
     let after = std::fs::read_to_string(&file)?;
     ensure!(after.trim() == "Shopping\n- milk\n- eggs", "wrong result: {after:?}");
     println!("ok   one approved edit fixed the file ({:?})", run.tools);
+    Ok(())
+}
+
+/// Prints how a model answers questions about a project, to judge by eye.
+fn ask(engines: &Path, models: &Path, model: &str, folder: &Path, questions: &[&str]) -> Result<()> {
+    let server = start_server(engines, models)?;
+    server.load(model)?;
+    let chat = start_agent(engines, &server, model, &tools::canonical_root(folder)?)?;
+    for q in questions {
+        let start = Instant::now();
+        let run = turn(&chat, q, Duration::from_secs(600), |_| false)?;
+        println!("\n## {q}\n[{:.0} s, tools: {:?}]\n{}", start.elapsed().as_secs_f64(), run.tools, run.text.trim());
+    }
     Ok(())
 }
 

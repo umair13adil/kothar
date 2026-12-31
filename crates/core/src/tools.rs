@@ -236,6 +236,15 @@ fn walk(dir: &Path) -> impl Iterator<Item = ignore::DirEntry> {
         .skip(1) // The folder itself.
 }
 
+/// All files worth showing, as paths from `root` with "/" between folders.
+pub(crate) fn files(root: &Path) -> Vec<String> {
+    walk(root)
+        .take(50_000)
+        .filter(|e| e.file_type().is_some_and(|t| t.is_file()))
+        .map(|e| shown(root, e.path()))
+        .collect()
+}
+
 fn shown(root: &Path, path: &Path) -> String {
     path.strip_prefix(root).unwrap_or(path).to_string_lossy().replace('\\', "/")
 }
