@@ -4,6 +4,10 @@
 
 **Bring your own agent. Give it real tools. Keep everything on your computer.**
 
+![Kothar asks before it renames six invoices and creates a totals file](docs/images/hero.png)
+
+*The pictures on this page are design previews. They show where Kothar is going. The test app you can build today is much plainer.*
+
 > **Status: early build.** There is nothing to download yet. This page tells you where Kothar is going, and [what works today](#where-we-are) says how far along it is.
 
 ---
@@ -40,11 +44,19 @@ We mean something more personal. The agent works at *your* desk, on *your* files
 
 **Skills in one tap.** Need an agent that can sort invoices or tidy a spreadsheet? Tap **Add**. The card shows what the skill can touch before you say yes.
 
+![The Skills page: six skills, each with an Add button and a list of what it can touch](docs/images/skills.png)
+
 **Any local model, any time.** Kothar looks at your computer, suggests the model that suits it, and downloads it for you. Switch in the middle of a thread and carry on. On a supported Mac, Apple Intelligence is there from the first minute.
+
+![The Models page: Gemma 4 12B picked for a Mac with 16 GB of memory, and other models with the memory each one needs](docs/images/models.png)
 
 **An agent that asks first.** It works in the one folder you choose. You see the exact change before it happens, and you can undo a whole turn.
 
+![Kothar on Windows shows a two-line code fix, then asks before it goes online to push it](docs/images/agent.png)
+
 **Memory you can read.** What Kothar remembers is kept in plain notes. Open them, edit them, delete them.
+
+![The Memory page: short notes with Edit and Delete, and one new note waiting for a yes](docs/images/memory.png)
 
 **A light app.** Our target is an installer under 120 MB, before models. No account. No usage tracking.
 
