@@ -23,10 +23,16 @@ To try it, put one or more `.gguf` model files in a folder, start the app, choos
 ```sh
 cargo test -p kothar-core
 cargo run -p kothar-core --bin kothar-probe -- sandbox
+cargo run -p kothar-core --bin kothar-probe -- server src-tauri/engines MODELS_FOLDER
 cargo run -p kothar-core --bin kothar-probe -- edit src-tauri/engines MODELS_FOLDER MODEL
+cargo run -p kothar-core --bin kothar-probe -- tasks src-tauri/engines MODELS_FOLDER MODEL
 ```
 
-`kothar-probe` runs the phase 0 checks with the same code as the app. The automatic builds run it on a Mac and on Windows for each pull request.
+`kothar-probe` runs the phase 0 checks with the same code as the app. `server` needs two models in the folder.
+
+For the installer size and idle memory, build the installer, then run `python3 scripts/measure.py` (it needs `pip install psutil`).
+
+Run these on your own computer before you open a pull request. The automatic builds on GitHub are paused, so say in the pull request what you ran and on which system. Nothing checks Windows automatically for now.
 
 ## Where things are
 

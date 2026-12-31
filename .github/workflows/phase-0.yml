@@ -1,9 +1,9 @@
 name: Phase 0
-# Mac minutes count ten times and Windows minutes twice against a private
-# repository's free minutes, so this runs for pull requests only.
+# Paused: the checks run on a developer's Mac for now (see CONTRIBUTING.md).
+# This starts only by hand. To bring the automatic runs back, add:
+#   pull_request:
+#     paths-ignore: ["**.md"]
 on:
-  pull_request:
-    paths-ignore: ["**.md"]
   workflow_dispatch:
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -98,8 +98,8 @@ jobs:
       - name: "Question 4: the sandbox holds"
         run: ./target/release/kothar-probe sandbox
 
-  # A 7 GB download, so only when asked for: by hand, or with a "ten-tasks"
-  # label on the pull request. GitHub's Macs have too little memory for it.
+  # A 7 GB download, so with automatic runs it
+  # needs a "ten-tasks" label on the pull request. GitHub's Macs have too little memory for it.
   ten-tasks:
     name: Ten file tasks on Windows
     if: ${{ github.event_name == 'workflow_dispatch' || contains(github.event.pull_request.labels.*.name, 'ten-tasks') }}
