@@ -18,6 +18,25 @@ use std::sync::mpsc::{channel, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+/// Something the user can talk to: the agent, or Apple Intelligence.
+pub trait Chat: Send + Sync {
+    /// Sends one message and waits until the answer is complete.
+    fn prompt(&self, text: &str) -> Result<()>;
+    fn cancel(&self) -> Result<()>;
+    /// Stops it, also while it is working. Safe to call twice.
+    fn close(&self);
+    fn answer(&self, _id: u64, _allow: bool) -> Result<()> {
+        bail!("this question is no longer open")
+    }
+    /// Files changed by approved edits this turn. Commands are not covered.
+    fn undo_count(&self) -> usize {
+        0
+    }
+    fn undo(&self) -> Result<usize> {
+        Ok(0)
+    }
+}
+
 pub struct AgentConfig {
     /// A Kothar executable, started by goose as the file tools.
     pub helper: PathBuf,
@@ -36,6 +55,10 @@ pub struct AgentConfig {
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Event {
     Text { text: String },
+    /// The whole answer so far, in place of what was sent before.
+    Replace { text: String },
+    /// Something the app says about the chat, not the model.
+    Note { text: String },
     /// A tool the agent used, for the activity line.
     Tool { name: String, args: Value },
     /// Needs an answer through [`Agent::answer`].
@@ -73,10 +96,19 @@ You are Kothar, an assistant that works on files in one folder on the user's com
 
 - Do the work with your tools. Do not only describe it.
 - Paths are relative to the folder. List the files if you do not know their names, and read a file before you change it.
+- In a project with many files, use search_files to find where something is.
+- When you explain code, name the files you looked at.
 - To change part of a file use edit_file. Use write_file only for a new file or a full rewrite.
 - Change only what the user asked for.
 - The user approves each change in the app, so do not ask for permission in text.
 - When you are done, say what you changed in one or two sentences.
+";
+
+const CHAT_PROMPT: &str = "\
+You are Kothar, a friendly assistant that runs on the user's own computer.
+
+- Answer the question directly and clearly. Write code in full when asked for it.
+- You cannot see files or run programs in this chat. If the user wants that, tell them to open a project folder in Kothar.
 ";
 
 /// goose ships more than twenty tools of its own. All are off: small models
@@ -86,7 +118,7 @@ const GOOSE_EXTENSIONS_OFF: &[&str] = &[
     "summarize", "code_execution", "scheduler",
 ];
 
-fn write_goose_settings(home: &Path) -> Result<()> {
+fn write_goose_settings(home: &Path, prompt: &str) -> Result<()> {
     let config = home.join("config");
     std::fs::create_dir_all(config.join("prompts"))?;
     let mut yaml = String::from("extensions:\n");
@@ -96,14 +128,14 @@ fn write_goose_settings(home: &Path) -> Result<()> {
         );
     }
     std::fs::write(config.join("config.yaml"), yaml)?;
-    std::fs::write(config.join("prompts/system.md"), SYSTEM_PROMPT)?;
+    std::fs::write(config.join("prompts/system.md"), prompt)?;
     Ok(())
 }
 
 impl Agent {
     pub fn start(cfg: &AgentConfig, on_event: impl Fn(Event) + Send + Sync + 'static) -> Result<Self> {
         let root = crate::tools::canonical_root(&cfg.folder)?;
-        write_goose_settings(&cfg.home)?;
+        write_goose_settings(&cfg.home, if cfg.tools { SYSTEM_PROMPT } else { CHAT_PROMPT })?;
         let approvals = Approvals::fresh(cfg.home.join("approvals"))?;
         let log = std::fs::File::create(cfg.home.join("agent.log"))?;
 
@@ -180,18 +212,31 @@ impl Agent {
         Ok(agent)
     }
 
-    /// Sends one message and waits until the agent is done with it.
-    pub fn prompt(&self, text: &str) -> Result<String> {
+    fn request(&self, method: &str, params: Value, limit: Option<Duration>) -> Result<Value> {
+        let id = self.next.fetch_add(1, Ordering::Relaxed);
+        let (tx, rx) = channel();
+        self.shared.replies.lock().unwrap().insert(id, tx);
+        self.shared.send(&json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params }))?;
+        let got = match limit {
+            Some(d) => rx.recv_timeout(d).map_err(|e| anyhow::anyhow!("{method}: {e}")),
+            None => rx.recv().map_err(|_| anyhow::anyhow!("the agent stopped")),
+        };
+        got?
+    }
+}
+
+impl Chat for Agent {
+    fn prompt(&self, text: &str) -> Result<()> {
         *self.shared.undo.lock().unwrap() = Undo::default();
-        let r = self.request(
+        self.request(
             "session/prompt",
             json!({ "sessionId": self.session, "prompt": [{ "type": "text", "text": text }] }),
             None,
         )?;
-        Ok(r["stopReason"].as_str().unwrap_or("").to_owned())
+        Ok(())
     }
 
-    pub fn cancel(&self) -> Result<()> {
+    fn cancel(&self) -> Result<()> {
         // ACP: every open question must be answered as cancelled.
         let open: Vec<_> = self.shared.asks.lock().unwrap().drain().collect();
         for (_, w) in open {
@@ -202,7 +247,7 @@ impl Agent {
     }
 
     /// "Don't allow" also ends the turn, so the user can say what to do instead.
-    pub fn answer(&self, id: u64, allow: bool) -> Result<()> {
+    fn answer(&self, id: u64, allow: bool) -> Result<()> {
         let Some(w) = self.shared.asks.lock().unwrap().remove(&id) else {
             bail!("this question is no longer open")
         };
@@ -231,17 +276,15 @@ impl Agent {
         Ok(())
     }
 
-    /// Files changed by approved edits this turn. Commands are not covered.
-    pub fn undo_count(&self) -> usize {
+    fn undo_count(&self) -> usize {
         self.shared.undo.lock().unwrap().len()
     }
 
-    pub fn undo(&self) -> Result<usize> {
+    fn undo(&self) -> Result<usize> {
         self.shared.undo.lock().unwrap().restore()
     }
 
-    /// Stops the agent, also while it is working. Safe to call twice.
-    pub fn close(&self) {
+    fn close(&self) {
         // goose stops, and stops the file tools, when its input closes.
         self.shared.stdin.lock().unwrap().take();
         let mut child = self.child.lock().unwrap();
@@ -253,18 +296,6 @@ impl Agent {
         }
         let _ = child.kill();
         let _ = child.wait();
-    }
-
-    fn request(&self, method: &str, params: Value, limit: Option<Duration>) -> Result<Value> {
-        let id = self.next.fetch_add(1, Ordering::Relaxed);
-        let (tx, rx) = channel();
-        self.shared.replies.lock().unwrap().insert(id, tx);
-        self.shared.send(&json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params }))?;
-        let got = match limit {
-            Some(d) => rx.recv_timeout(d).map_err(|e| anyhow::anyhow!("{method}: {e}")),
-            None => rx.recv().map_err(|_| anyhow::anyhow!("the agent stopped")),
-        };
-        got?
     }
 }
 

@@ -6,7 +6,7 @@
 //!   kothar-probe tasks  ENGINES MODELS MODEL [FIRST-LAST]
 
 use anyhow::{bail, ensure, Context, Result};
-use kothar_core::agent::{Agent, AgentConfig, Event};
+use kothar_core::agent::{Agent, AgentConfig, Chat as _, Event};
 use kothar_core::llama::{Llama, LlamaConfig};
 use kothar_core::policy::Proposal;
 use kothar_core::source::ModelSource;
@@ -140,10 +140,18 @@ fn exe(name: &str) -> String {
 }
 
 fn start_server(engines: &Path, models: &Path) -> Result<Llama> {
+    let mut list = Vec::new();
+    for e in std::fs::read_dir(tools::canonical_root(models)?)?.flatten() {
+        let path = e.path();
+        if path.extension().is_some_and(|x| x == "gguf") {
+            list.push((path.file_stem().unwrap().to_string_lossy().into_owned(), path));
+        }
+    }
+    list.sort();
     Llama::start(&LlamaConfig {
         helper: std::env::current_exe()?,
         server: std::fs::canonicalize(engines.join("llama").join(exe("llama-server"))).map(tools::plain)?,
-        models_dir: tools::canonical_root(models)?,
+        models: list,
         log: std::env::temp_dir().join("kothar-model-server.log"),
         context: CONTEXT,
     })
@@ -178,7 +186,7 @@ fn check_server(engines: &Path, models: &Path) -> Result<()> {
     ensure!(ids.len() >= 2, "this test needs two models, found {ids:?}");
     println!("ok   model server started with {} models", ids.len());
     for id in &ids {
-        let known = models.join(format!("{id}.gguf")).exists() || models.join(id).is_dir();
+        let known = models.join(format!("{id}.gguf")).exists();
         ensure!(known, "{id} is listed but is not in the models folder");
     }
     println!("ok   only models from the chosen folder are listed");
@@ -247,9 +255,9 @@ struct Run {
 }
 
 /// One message to a new agent. `allow` answers each question.
-type Chat = (Arc<Agent>, mpsc::Receiver<Event>);
+type Talk = (Arc<Agent>, mpsc::Receiver<Event>);
 
-fn start_agent(engines: &Path, source: &dyn ModelSource, model: &str, folder: &Path) -> Result<Chat> {
+fn start_agent(engines: &Path, source: &dyn ModelSource, model: &str, folder: &Path) -> Result<Talk> {
     let home = std::env::temp_dir().join(format!("kothar-probe-agent-{}", std::process::id()));
     let (tx, rx) = mpsc::channel();
     let agent = Arc::new(Agent::start(
@@ -268,7 +276,7 @@ fn start_agent(engines: &Path, source: &dyn ModelSource, model: &str, folder: &P
     Ok((agent, rx))
 }
 
-fn turn((agent, rx): &Chat, prompt: &str, limit: Duration, allow: impl Fn(&Proposal) -> bool) -> Result<Run> {
+fn turn((agent, rx): &Talk, prompt: &str, limit: Duration, allow: impl Fn(&Proposal) -> bool) -> Result<Run> {
     let (worker, prompt) = (Arc::clone(agent), prompt.to_owned());
     let done = std::thread::spawn(move || worker.prompt(&prompt));
     let mut run = Run { text: String::new(), asked: 0, tools: vec![] };
@@ -286,7 +294,7 @@ fn turn((agent, rx): &Chat, prompt: &str, limit: Duration, allow: impl Fn(&Propo
                 run.asked += 1;
                 agent.answer(id, allow(&proposal))?;
             }
-            Err(_) => {}
+            Ok(_) | Err(_) => {}
         }
     }
     done.join().expect("agent thread")?;

@@ -14,7 +14,8 @@ use std::time::{Duration, Instant};
 pub struct LlamaConfig {
     pub helper: PathBuf,
     pub server: PathBuf,
-    pub models_dir: PathBuf,
+    /// Names and files. The files can be anywhere on the computer.
+    pub models: Vec<(String, PathBuf)>,
     pub log: PathBuf,
     pub context: u32,
 }
@@ -44,13 +45,15 @@ impl Llama {
         let port = TcpListener::bind("127.0.0.1:0")?.local_addr()?.port();
         let key = random_key()?;
         let log = File::create(&cfg.log).context("could not create the model server log")?;
+        let preset = cfg.log.with_file_name("models.ini");
+        std::fs::write(&preset, preset_text(&cfg.models)?)?;
         let args = [
             "--host".into(),
             "127.0.0.1".into(),
             "--port".into(),
             port.to_string(),
-            "--models-dir".into(),
-            cfg.models_dir.to_string_lossy().into_owned(),
+            "--models-preset".into(),
+            preset.to_string_lossy().into_owned(),
             "--models-max".into(),
             "1".into(),
             "--ctx-size".into(),
@@ -192,6 +195,20 @@ impl ModelSource for Llama {
         self.post("/models/unload?wait=1", json!({ "model": model }))?;
         self.wait_status(model, "unloaded", Duration::from_secs(20))
     }
+}
+
+/// The list of models, in the format llama-server reads.
+fn preset_text(models: &[(String, PathBuf)]) -> Result<String> {
+    let mut text = String::from("version = 1\n");
+    for (name, path) in models {
+        let path = path.to_str().context("the model's path has unusual characters")?;
+        // Both would end the value or start a new line in this format.
+        if path.contains([';', '#', '\n', '\r']) || name.contains([']', '[', '\n', '\r']) {
+            bail!("{path}: move this model to a folder without ; or # in its name");
+        }
+        text += &format!("\n[{name}]\nmodel = {path}\n");
+    }
+    Ok(text)
 }
 
 fn random_key() -> Result<String> {

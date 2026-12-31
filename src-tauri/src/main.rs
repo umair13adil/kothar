@@ -1,19 +1,50 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-use kothar_core::agent::{Agent, AgentConfig, Event};
+mod settings;
+
+use kothar_core::agent::{Agent, AgentConfig, Chat, Event};
+use kothar_core::apple::{self, Apple};
+use kothar_core::catalog;
+use kothar_core::computer::{self, Computer};
+use kothar_core::download;
+use kothar_core::library::{self, Local};
 use kothar_core::llama::{Llama, LlamaConfig};
-use kothar_core::source::{Model, ModelSource};
+use kothar_core::source::ModelSource;
+use settings::Settings;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use tauri::{Emitter, Manager, State};
-
-const CONTEXT: u32 = 16_384;
 
 #[derive(Default)]
 struct App {
     // Listed first so that it is dropped first: the agent uses the server.
-    agent: Mutex<Option<Arc<Agent>>>,
-    source: Mutex<Option<Arc<dyn ModelSource>>>,
+    chat: Mutex<Option<Arc<dyn Chat>>>,
+    server: Mutex<Option<Server>>,
+    /// The model in use, by id.
+    model: Mutex<Option<String>>,
+    /// Found on this computer at the last look.
+    local: Mutex<Vec<Local>>,
+    talk: Mutex<Talk>,
+    /// Set to true to stop the download that is running.
+    download: Mutex<Option<Arc<AtomicBool>>>,
+    /// Held while the model or thread changes, so that changes come one by one.
+    changing: Mutex<()>,
+}
+
+struct Server {
+    llama: Arc<Llama>,
+    /// The models it was started with.
+    ids: Vec<String>,
+}
+
+/// What was said, so that another model can go on with it.
+#[derive(Default)]
+struct Talk {
+    turns: Vec<(String, String)>,
+    /// The model has not seen `turns` yet.
+    recap: bool,
+    reply: Arc<Mutex<String>>,
 }
 
 type Reply<T> = Result<T, String>;
@@ -26,109 +57,336 @@ struct Places {
     helper: PathBuf,
     llama: PathBuf,
     goose: PathBuf,
+    apple: PathBuf,
     data: PathBuf,
+    models: PathBuf,
 }
 
 fn places(app: &tauri::AppHandle) -> anyhow::Result<Places> {
     let engines = app.path().resource_dir()?.join("engines");
     let data = app.path().app_local_data_dir()?;
-    std::fs::create_dir_all(&data)?;
+    let models = data.join("models");
+    std::fs::create_dir_all(&models)?;
     let exe = std::env::consts::EXE_SUFFIX;
     Ok(Places {
         helper: std::env::current_exe()?,
         llama: engines.join("llama").join(format!("llama-server{exe}")),
         goose: engines.join("goose").join(format!("goose{exe}")),
+        apple: engines.join("apple").join("kothar-apple"),
         data,
+        models,
     })
 }
 
-/// DeepSeek's R1 distills never see the tool list, so they only chat.
-fn can_use_tools(model: &str) -> bool {
-    !model.to_lowercase().contains("deepseek-r1")
+#[derive(serde::Serialize)]
+struct Setup {
+    computer: Computer,
+    /// Already on this computer.
+    local: Vec<Local>,
+    /// To download, the ones that are not here yet.
+    offers: Vec<Offer>,
+    /// The recommended model and a smaller one, by catalog id.
+    best: Option<&'static str>,
+    smaller: Option<&'static str>,
+    apple: apple::State,
+    /// The model to start with: the last one used, or the best one here.
+    start: Option<String>,
+    /// No model was ever chosen, so show the welcome screen.
+    first: bool,
+    folders: Vec<PathBuf>,
+}
+
+#[derive(serde::Serialize)]
+struct Offer {
+    #[serde(flatten)]
+    entry: &'static catalog::Entry,
+    fits: bool,
+    /// Bytes of a stopped download.
+    started: u64,
 }
 
 // Every command that waits is `async`, which keeps it off the window's thread.
 
 #[tauri::command(async)]
-fn open_models(app: tauri::AppHandle, state: State<App>, folder: PathBuf) -> Reply<Vec<Model>> {
+fn setup(app: tauri::AppHandle, state: State<App>) -> Reply<Setup> {
     let p = places(&app).map_err(text)?;
-    close_agent(&state);
-    let mut slot = state.source.lock().unwrap();
-    slot.take(); // Stops the old server before the new one starts.
-    let llama = Llama::start(&LlamaConfig {
-        helper: p.helper,
-        server: p.llama,
-        models_dir: folder,
-        log: p.data.join("model-server.log"),
-        context: CONTEXT,
+    let s = Settings::read(&p.data);
+    let computer = computer::detect();
+    let (local, apple) = std::thread::scope(|t| {
+        let apple = t.spawn(|| apple::state(&p.apple));
+        (library::scan(&p.models, &s.files), apple.join().unwrap_or(apple::State::Unsupported))
+    });
+    let (best, smaller) = catalog::best(computer.memory_gb);
+    let used = s.model.clone().filter(|id| {
+        local.iter().any(|m| m.id == *id) || (id == apple::ID && apple == apple::State::Ready)
+    });
+    let start = used.or_else(|| library::preselect(&local, computer.memory_gb).map(|m| m.id.clone()));
+    let offers = catalog::MODELS
+        .iter()
+        .filter(|m| !local.iter().any(|l| l.id == m.id))
+        .map(|entry| Offer {
+            entry,
+            fits: entry.ram_gb <= catalog::budget_gb(computer.memory_gb),
+            started: download::started(&p.models, entry),
+        })
+        .collect();
+    *state.local.lock().unwrap() = local.clone();
+    Ok(Setup {
+        local,
+        offers,
+        best: best.map(|m| m.id),
+        smaller: smaller.map(|m| m.id),
+        apple,
+        start,
+        first: s.model.is_none(),
+        folders: s.folders.into_iter().filter(|f| f.is_dir()).collect(),
+        computer,
     })
-    .map_err(text)?;
-    let models = llama.models().map_err(text)?;
-    *slot = Some(Arc::new(llama));
-    Ok(models)
 }
 
+/// Makes a model ready. Ends the open thread: call `open_thread` next.
 #[tauri::command(async)]
-fn open_thread(app: tauri::AppHandle, state: State<App>, folder: PathBuf, model: String) -> Reply<bool> {
+fn use_model(app: tauri::AppHandle, state: State<App>, id: String) -> Reply<()> {
+    let _one = state.changing.lock().unwrap();
     let p = places(&app).map_err(text)?;
-    let source = state.source.lock().unwrap().clone().ok_or("Choose a model folder first.")?;
-    close_agent(&state);
-    source.load(&model).map_err(text)?;
-    let tools = can_use_tools(&model);
+    close_chat(&state);
+    *state.model.lock().unwrap() = None;
+    if id == apple::ID {
+        if apple::state(&p.apple) != apple::State::Ready {
+            return Err("Apple Intelligence is not ready on this computer.".into());
+        }
+        state.server.lock().unwrap().take(); // Frees the other model's memory.
+    } else {
+        let local = state.local.lock().unwrap().clone();
+        if !local.iter().any(|m| m.id == id) {
+            return Err("That model is no longer on this computer.".into());
+        }
+        let mut server = state.server.lock().unwrap();
+        if !server.as_ref().is_some_and(|s| s.ids.contains(&id)) {
+            server.take(); // Stops the old server before the new one starts.
+            let llama = Llama::start(&LlamaConfig {
+                helper: p.helper,
+                server: p.llama,
+                models: local.iter().map(|m| (m.id.clone(), m.path.clone())).collect(),
+                log: p.data.join("model-server.log"),
+                context: context(),
+            })
+            .map_err(text)?;
+            *server = Some(Server { llama: Arc::new(llama), ids: local.into_iter().map(|m| m.id).collect() });
+        }
+        let llama = server.as_ref().expect("just set").llama.clone();
+        drop(server);
+        llama.load(&id).map_err(text)?;
+    }
+    *state.model.lock().unwrap() = Some(id.clone());
+    Settings::change(&p.data, |s| s.model = Some(id)).map_err(text)
+}
+
+/// Longer threads where there is memory for it.
+fn context() -> u32 {
+    if computer::detect().memory_gb >= 16.0 { 32_768 } else { 16_384 }
+}
+
+/// Starts a thread, in a project folder or as a plain chat. With `keep` it
+/// goes on with the current conversation. Returns whether it can use files.
+#[tauri::command(async)]
+fn open_thread(app: tauri::AppHandle, state: State<App>, folder: Option<PathBuf>, keep: bool) -> Reply<bool> {
+    let _one = state.changing.lock().unwrap();
+    let p = places(&app).map_err(text)?;
+    let model = state.model.lock().unwrap().clone().ok_or("Choose a model first.")?;
+    close_chat(&state);
+    let reply = Arc::new(Mutex::new(String::new()));
+    {
+        let mut talk = state.talk.lock().unwrap();
+        if !keep {
+            talk.turns.clear();
+        }
+        // The model was changed in the middle of a reply: keep that part.
+        let part = std::mem::take(&mut *talk.reply.lock().unwrap());
+        if let Some(last) = talk.turns.last_mut().filter(|t| t.1.is_empty()) {
+            last.1 = part;
+        }
+        talk.recap = !talk.turns.is_empty();
+        talk.reply = reply.clone();
+    }
     let window = app.clone();
-    let agent = Agent::start(
-        &AgentConfig {
-            helper: p.helper,
-            goose: p.goose,
-            home: p.data.join("agent"),
-            folder,
-            endpoint: source.endpoint(),
-            model,
-            context: CONTEXT,
-            tools,
-        },
-        move |e: Event| {
-            let _ = window.emit("agent", e);
-        },
-    )
-    .map_err(text)?;
-    *state.agent.lock().unwrap() = Some(Arc::new(agent));
+    let on_event = move |e: Event| {
+        // The last words of a thread that was closed do not belong in this one.
+        if !Arc::ptr_eq(&window.state::<App>().talk.lock().unwrap().reply, &reply) {
+            return;
+        }
+        match &e {
+            Event::Text { text } => reply.lock().unwrap().push_str(text),
+            Event::Replace { text } => *reply.lock().unwrap() = text.clone(),
+            _ => {}
+        }
+        let _ = window.emit("agent", e);
+    };
+    let (chat, tools): (Arc<dyn Chat>, bool) = if model == apple::ID {
+        (Arc::new(Apple::start(&p.apple, on_event).map_err(text)?), false)
+    } else {
+        let can = state.local.lock().unwrap().iter().any(|m| m.id == model && m.tools);
+        let tools = can && folder.is_some();
+        let endpoint = {
+            let server = state.server.lock().unwrap();
+            server.as_ref().ok_or("Choose a model first.")?.llama.endpoint()
+        };
+        // A plain chat still needs some folder to start in. This one is empty.
+        let empty = p.data.join("chat");
+        std::fs::create_dir_all(&empty).map_err(text)?;
+        let agent = Agent::start(
+            &AgentConfig {
+                helper: p.helper,
+                goose: p.goose,
+                home: p.data.join("agent"),
+                folder: if tools { folder.clone().expect("checked") } else { empty },
+                endpoint,
+                model,
+                context: context(),
+                tools,
+            },
+            on_event,
+        )
+        .map_err(text)?;
+        (Arc::new(agent), tools)
+    };
+    *state.chat.lock().unwrap() = Some(chat);
+    if let (Some(f), true) = (folder, tools) {
+        Settings::change(&p.data, |s| {
+            s.folders.retain(|x| *x != f);
+            s.folders.insert(0, f);
+            s.folders.truncate(5);
+        })
+        .map_err(text)?;
+    }
     Ok(tools)
 }
 
-fn close_agent(state: &App) {
-    // Not just dropped: a message in progress still holds the agent.
-    if let Some(agent) = state.agent.lock().unwrap().take() {
-        let _ = agent.cancel();
-        agent.close();
+fn close_chat(state: &App) {
+    // Not just dropped: a message in progress still holds it.
+    if let Some(chat) = state.chat.lock().unwrap().take() {
+        let _ = chat.cancel();
+        chat.close();
     }
 }
 
-fn agent(state: &State<App>) -> Reply<Arc<Agent>> {
-    state.agent.lock().unwrap().clone().ok_or_else(|| "Open a folder first.".into())
+fn chat(state: &State<App>) -> Reply<Arc<dyn Chat>> {
+    state.chat.lock().unwrap().clone().ok_or_else(|| "Start a chat first.".into())
+}
+
+/// The end of the conversation, for a model that has not seen it.
+fn recap(turns: &[(String, String)], limit: usize) -> String {
+    let mut parts = Vec::new();
+    let mut size = 0;
+    for (user, reply) in turns.iter().rev() {
+        let part = format!("User: {user}\nAssistant: {reply}\n");
+        size += part.len();
+        if size > limit {
+            break;
+        }
+        parts.push(part);
+    }
+    if parts.is_empty() {
+        return String::new();
+    }
+    parts.reverse();
+    format!("This is the conversation so far:\n\n{}\nGo on with it. The user's new message:\n\n", parts.join("\n"))
 }
 
 /// Returns how many files can be put back.
 #[tauri::command(async)]
 fn send(state: State<App>, text: String) -> Reply<usize> {
-    let agent = agent(&state)?;
-    agent.prompt(&text).map_err(self::text)?;
-    Ok(agent.undo_count())
+    let chat = chat(&state)?;
+    let small = state.model.lock().unwrap().as_deref() == Some(apple::ID);
+    let (message, reply) = {
+        let mut talk = state.talk.lock().unwrap();
+        let before = if std::mem::take(&mut talk.recap) {
+            recap(&talk.turns, if small { 3_000 } else { 16_000 })
+        } else {
+            String::new()
+        };
+        talk.reply.lock().unwrap().clear();
+        let message = before + &text;
+        talk.turns.push((text, String::new()));
+        (message, talk.reply.clone())
+    };
+    let result = chat.prompt(&message).map_err(self::text);
+    {
+        let mut talk = state.talk.lock().unwrap();
+        // Not if another thread was opened meanwhile.
+        if Arc::ptr_eq(&talk.reply, &reply) {
+            let said = std::mem::take(&mut *reply.lock().unwrap());
+            if let Some(last) = talk.turns.last_mut() {
+                last.1 = said;
+            }
+        }
+    }
+    result?;
+    Ok(chat.undo_count())
 }
 
 #[tauri::command(async)]
 fn answer(state: State<App>, id: u64, allow: bool) -> Reply<()> {
-    agent(&state)?.answer(id, allow).map_err(text)
+    chat(&state)?.answer(id, allow).map_err(text)
 }
 
 #[tauri::command(async)]
 fn stop(state: State<App>) -> Reply<()> {
-    agent(&state)?.cancel().map_err(text)
+    chat(&state)?.cancel().map_err(text)
 }
 
 #[tauri::command(async)]
 fn undo(state: State<App>) -> Reply<usize> {
-    agent(&state)?.undo().map_err(text)
+    chat(&state)?.undo().map_err(text)
+}
+
+/// Returns true once the model is here, and false if the user stopped it.
+#[tauri::command(async)]
+fn get_model(app: tauri::AppHandle, state: State<App>, id: String) -> Reply<bool> {
+    let p = places(&app).map_err(text)?;
+    let entry = catalog::find(&id).ok_or("Kothar does not know that model.")?;
+    let stop = Arc::new(AtomicBool::new(false));
+    {
+        let mut slot = state.download.lock().unwrap();
+        if slot.is_some() {
+            return Err("Another download is still running. Stop it first.".into());
+        }
+        *slot = Some(stop.clone());
+    }
+    let done = download::run(&p.models, entry, &stop, |progress| {
+        let _ = app.emit("download", (&id, progress));
+    });
+    state.download.lock().unwrap().take();
+    Ok(done.map_err(text)?.is_some())
+}
+
+#[tauri::command]
+fn stop_download(state: State<App>) {
+    if let Some(stop) = &*state.download.lock().unwrap() {
+        stop.store(true, Ordering::Relaxed);
+    }
+}
+
+/// Remembers a model file that is somewhere else on the computer.
+#[tauri::command(async)]
+fn add_model(app: tauri::AppHandle, path: PathBuf) -> Reply<String> {
+    let p = places(&app).map_err(text)?;
+    let m = library::describe(&path, None, "Your file")
+        .ok_or("Kothar cannot chat with this file. It needs a chat model in the GGUF format.")?;
+    Settings::change(&p.data, |s| {
+        if !s.files.contains(&path) {
+            s.files.push(path);
+        }
+    })
+    .map_err(text)?;
+    Ok(m.name)
+}
+
+/// Opens the page of System Settings where Apple Intelligence is turned on.
+#[tauri::command(async)]
+fn apple_settings() -> Reply<()> {
+    let page = "x-apple.systempreferences:com.apple.Siri-Settings.extension";
+    std::process::Command::new("open").arg(page).status().map(drop).map_err(text)
 }
 
 fn main() {
@@ -136,15 +394,30 @@ fn main() {
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .manage(App::default())
-        .invoke_handler(tauri::generate_handler![open_models, open_thread, send, answer, stop, undo])
+        .invoke_handler(tauri::generate_handler![
+            setup, use_model, open_thread, send, answer, stop, undo, get_model, stop_download, add_model, apple_settings
+        ])
         .build(tauri::generate_context!())
         .expect("could not start Kothar");
     app.run(|app, event| {
         if let tauri::RunEvent::Exit = event {
             // Tauri does not drop managed state on exit, so stop them here.
             let state = app.state::<App>();
-            close_agent(&state);
-            state.source.lock().unwrap().take();
+            close_chat(&state);
+            state.server.lock().unwrap().take();
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::recap;
+
+    #[test]
+    fn recap_keeps_the_newest_turns() {
+        let turns = [("old".repeat(50), "a".into()), ("new".into(), "b".into())];
+        let r = recap(&turns, 60);
+        assert!(r.contains("User: new\nAssistant: b") && !r.contains("old"));
+        assert_eq!(recap(&[], 60), "");
+    }
 }

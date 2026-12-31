@@ -2,8 +2,13 @@
 //! the file tools the agent is given, and the sandbox commands run in.
 
 pub mod agent;
+pub mod apple;
 pub mod approvals;
+pub mod catalog;
+pub mod computer;
+pub mod download;
 pub mod helper;
+pub mod library;
 pub mod llama;
 pub mod policy;
 pub mod process;

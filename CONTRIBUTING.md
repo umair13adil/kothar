@@ -1,10 +1,10 @@
 # Working on Kothar
 
-Kothar is in phase 0: a bare app that tests whether the plan works. What it found is in [docs/phase-0.md](docs/phase-0.md).
+Phase 0, a bare app that tested whether the plan works, is done. What it found is in [docs/phase-0.md](docs/phase-0.md).
 
 ## Build it
 
-You need Rust, Python 3 and Node (only for the Tauri command line).
+You need Rust, Python 3 and Node (only for the Tauri command line). On a Mac you also need Xcode with the macOS 26 SDK or later, for the small Apple Intelligence program.
 
 ```sh
 python3 scripts/fetch_engines.py       # llama.cpp and goose, pinned and checked
@@ -16,12 +16,12 @@ If the Mac build stops with "AppleEvent timed out", Finder did not answer. Run t
 
 Supported: Macs with Apple silicon on macOS 15 or later, and 64-bit Windows. Commands need Windows 11 24H2 or later with recent updates. Linux works for development.
 
-To try it, put one or more `.gguf` model files in a folder, start the app, choose that folder, then choose a folder to work in.
+The app finds models that are already on the computer (Hugging Face, LM Studio, Jan and Ollama folders) and can download others. Then open a project folder, or just chat.
 
 ## Check it
 
 ```sh
-cargo test -p kothar-core
+cargo test
 cargo run -p kothar-core --bin kothar-probe -- sandbox
 cargo run -p kothar-core --bin kothar-probe -- server src-tauri/engines MODELS_FOLDER
 cargo run -p kothar-core --bin kothar-probe -- edit src-tauri/engines MODELS_FOLDER MODEL
@@ -40,6 +40,10 @@ Run these on your own computer before you open a pull request. The automatic bui
 | --- | --- |
 | `crates/core/src/source.rs` | What any source of models must offer. llama.cpp is the first. |
 | `crates/core/src/llama.rs` | Starts llama.cpp and switches models. |
+| `crates/core/src/catalog.rs` | The models Kothar offers, pinned, and which one suits a computer. |
+| `crates/core/src/computer.rs`, `library.rs` | The chip and memory, and the models already here. |
+| `crates/core/src/download.rs` | Downloads a model, goes on after a stop, and checks it. |
+| `crates/core/src/apple.rs`, `apple/` | Apple Intelligence, for chat only. |
 | `crates/core/src/agent.rs` | Talks to goose over the Agent Client Protocol. |
 | `crates/core/src/tools.rs` | The file tools the agent uses, limited to one folder. |
 | `crates/core/src/policy.rs`, `approvals.rs` | When to ask, and proof of what was approved. |
@@ -50,5 +54,6 @@ Run these on your own computer before you open a pull request. The automatic bui
 
 - A change happens only if the app recorded an approval for that exact change. Never add a way around `approvals.rs`.
 - The page shows file and model text only through `textContent`, never as HTML.
-- Nothing may contact the internet by itself.
+- Nothing may contact the internet by itself. A model downloads only after a click.
+- Every model in `catalog.rs` is pinned to one version and one SHA-256.
 - Engine versions change only in `scripts/fetch_engines.py`, with new hashes, and with the checks passing.
