@@ -12,6 +12,7 @@ use kothar_core::download;
 use kothar_core::formats;
 use kothar_core::library::{self, Local};
 use kothar_core::llama::{Llama, LlamaConfig};
+use kothar_core::next;
 use kothar_core::project;
 use kothar_core::policy::{Mode, Proposal};
 use kothar_core::skills::{self, Skill};
@@ -491,7 +492,7 @@ fn family(app: tauri::AppHandle, id: String) -> Reply<Option<threads::Head>> {
 fn about(p: &Proposal, folder: Option<&std::path::Path>) -> String {
     let short = |f: &std::path::Path| folder.and_then(|root| f.strip_prefix(root).ok()).unwrap_or(f).display().to_string();
     match p {
-        Proposal::Command { command } => command.clone(),
+        Proposal::Command { command, .. } => command.clone(),
         Proposal::Files { changes, .. } => changes.iter().map(|c| short(&c.path)).collect::<Vec<_>>().join(" to "),
     }
 }
@@ -577,6 +578,27 @@ fn send(app: tauri::AppHandle, state: State<App>, text: Option<String>, skills: 
     result?;
     let files = undo.lock().unwrap().len();
     Ok(files)
+}
+
+/// What the user could ask next, if that helps now. Mostly nothing.
+#[tauri::command(async)]
+fn next_questions(state: State<App>, past: next::Past) -> Reply<Vec<String>> {
+    let Some(model) = state.model.lock().unwrap().clone().filter(|m| m != apple::ID) else { return Ok(Vec::new()) };
+    let Some(at) = state.server.lock().unwrap().as_ref().map(|s| s.llama.endpoint()) else { return Ok(Vec::new()) };
+    let (question, answer, asked, files) = {
+        let talk = state.talk.lock().unwrap();
+        let asked: Vec<String> = talk.thread.turns.iter().filter_map(|t| t.user.clone()).collect();
+        let Some(last) = talk.thread.turns.last() else { return Ok(Vec::new()) };
+        // After a "no" or a plan there are other buttons.
+        let no = last.parts.iter().any(|p| matches!(p, Part::Decided { allowed: false, .. }));
+        let Some(question) = last.user.clone().filter(|_| !no && talk.thread.mode != Mode::Plan) else { return Ok(Vec::new()) };
+        (question, last.reply(), asked, talk.thread.folder.is_some() && talk.thread.mode != Mode::Read)
+    };
+    if !next::help(&question, &answer, past) {
+        return Ok(Vec::new());
+    }
+    // Only an extra. Without it nothing is wrong.
+    Ok(next::ask(&at, &model, &question, &answer, &asked, files).unwrap_or_default())
 }
 
 #[tauri::command(async)]
@@ -822,7 +844,7 @@ fn main() {
         .plugin(tauri_plugin_dialog::init())
         .manage(App::default())
         .invoke_handler(tauri::generate_handler![
-            setup, use_model, open_thread, change_context, set_mode, family, list_threads, read_thread, rename_thread, delete_thread, export_thread, send, answer, stop, undo, made, open_made, formats, ask_for_format, get_model, stop_download, add_model, apple_settings,
+            setup, use_model, open_thread, change_context, set_mode, family, list_threads, read_thread, rename_thread, delete_thread, export_thread, send, next_questions, answer, stop, undo, made, open_made, formats, ask_for_format, get_model, stop_download, add_model, apple_settings,
             list_skills, look_at_skill, add_skill, remove_skill, read_skill_file, save_skill
         ])
         .build(tauri::generate_context!())

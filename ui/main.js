@@ -502,6 +502,7 @@ $("model").onchange = () => {
     the list. `from` is the name of the chat that a side chat starts from. */
 async function openThread(start, { saved = null, note = null, introduce: again = false, added = false, from = null } = {}) {
   const mine = ++turn;
+  Object.assign(offered, { since: null, ignored: 0 });
   if (!model) return show("models");
   const { keep = false, beside = null } = start;
   const folder = keep || beside ? thread.folder : (start.folder ?? null);
@@ -730,7 +731,8 @@ function ask({ id, proposal }) {
   const card = add(el("section", "card ask"));
   const tile = el("div", "tile");
   if (proposal.kind === "command") {
-    card.append(el("h2", "", "Run this command in the folder?"));
+    card.append(el("h2", "", proposal.internet ? "Install this from the internet?" : "Run this command in the folder?"));
+    if (proposal.internet) card.append(el("p", "", "Only this install gets the internet. The packages go into this folder, and nothing in them runs yet. Check that the names are spelled right."));
     tile.append(el("pre", "", proposal.command));
   } else if (proposal.tool === "move_file") {
     card.append(el("h2", "", "Rename this file?"));
@@ -1047,6 +1049,10 @@ $("composer").onsubmit = async (ev) => {
   const mine = ++turn;
   $("text").value = "";
   $("text").oninput();
+  if ($("ideas")?.dataset.next) {
+    const used = [...$("ideas").children].some((b) => b.textContent === text);
+    offered.ignored = used ? 0 : offered.ignored + 1;
+  }
   $("ideas")?.remove();
   untried.clear();
   add(el("div", "bubble user", text));
@@ -1075,8 +1081,25 @@ $("composer").onsubmit = async (ev) => {
   busy(false);
   drawTabs();
   addWaiting();
+  if (!failed && stopped !== mine) offerNext(mine);
 };
-$("stop").onclick = () => invoke("stop").catch(problem);
+
+/** What to ask next, after an answer where that helps. The app decides. */
+const offered = { since: null, ignored: 0 };
+let stopped = 0; // The turn that the user stopped.
+async function offerNext(mine) {
+  if (offered.since !== null) offered.since += 1;
+  const list = await invoke("next_questions", { past: { ...offered } }).catch(() => []);
+  // The user may have gone on, or be writing.
+  if (mine !== turn || !list.length || $("ideas") || $("text").value.trim()) return;
+  for (const t of list) idea(t);
+  $("ideas").dataset.next = "yes";
+  Object.assign(offered, { since: 0 });
+}
+$("stop").onclick = () => {
+  stopped = turn;
+  invoke("stop").catch(problem);
+};
 
 function offerUndo() {
   for (const old of chat.querySelectorAll(".undo")) old.remove();

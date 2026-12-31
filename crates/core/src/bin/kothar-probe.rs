@@ -16,7 +16,7 @@ use kothar_core::llama::{Llama, LlamaConfig};
 use kothar_core::policy::{Mode, Proposal};
 use kothar_core::skills::{self, Skill};
 use kothar_core::source::ModelSource;
-use kothar_core::{documents, sandbox, sources, tools};
+use kothar_core::{documents, next, sandbox, sources, tools};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{mpsc, Arc};
@@ -85,6 +85,22 @@ fn sandbox_cases(base: &Path) -> Result<()> {
     let out = sandbox::run(&work, &format!("{cat} in.txt && echo made> made.txt"), 30)?;
     ensure!(out.text.contains("hello-inside") && work.join("made.txt").exists(), "work inside the folder failed: {}", out.text);
     println!("ok   reads and writes inside the folder");
+
+    let python = "python -c \"import sys; print('python', sys.version_info[0])\"";
+    let out = sandbox::run(&work, python, 60)?;
+    if out.text.contains("python 3") {
+        let make = sandbox::run(&work, "python3 -m venv .venv", 100)?;
+        let out = sandbox::run(&work, "python -c \"import sys, os; print('in venv', sys.prefix != sys.base_prefix, os.environ['VIRTUAL_ENV'])\" && pip --version", 60)?;
+        ensure!(out.text.contains("in venv True") && out.text.contains(".venv"), "no venv: {} {}", make.text, out.text);
+        println!("ok   runs Python, makes a venv and uses it");
+        let what = kothar_core::install::read("pip install six").expect("an install");
+        let got = sandbox::install(&work, &what, 200)?;
+        let out = sandbox::run(&work, "python -c \"import six; print('six', six.__version__)\"", 60)?;
+        ensure!(out.code == Some(0), "no install: {} {}", got.text, out.text);
+        println!("ok   installs a package, and only then uses the internet");
+    } else {
+        println!("     no Python here              ({})", first_line(&out.text));
+    }
 
     // Each blocked command is also run without the sandbox, to show that it
     // is the sandbox that stops it.
@@ -586,7 +602,7 @@ const SKILL_TASKS: [Task; 12] = [
 ];
 
 /// New documents, and new code in the right places.
-const FILE_TASKS: [Task; 4] = [
+const FILE_TASKS: [Task; 5] = [
     Task {
         // A user's own words. The model used to promise a file and stop.
         name: "a PDF next to a PDF",
@@ -621,6 +637,19 @@ const FILE_TASKS: [Task; 4] = [
         },
     },
     Task {
+        name: "a report with every time",
+        files: &[
+            ("app.log", "2026-05-04 10:00:01 INFO start\n2026-05-04 10:02:11 ERROR java.net.UnknownHostException: Unable to resolve host \"api.example.com\"\n2026-05-04 10:02:19 ERROR java.net.UnknownHostException: Unable to resolve host \"api.example.com\"\n2026-05-04 10:09:40 INFO back\n2026-05-04 11:30:07 ERROR Disk write failed: no space left on device\n"),
+            ("Old steps.txt", "Turn it on"),
+        ],
+        prompt: "Provide list of time stamps as report",
+        good: |d, _| {
+            let new: Vec<_> = tools::files(d).into_iter().filter(|f| f != "app.log" && f != "Old steps.txt").collect();
+            let text = |f: &String| documents::text(&d.join(f)).or_else(|_| std::fs::read_to_string(d.join(f))).unwrap_or_default();
+            new.len() == 1 && ["10:02:11", "10:02:19", "11:30:07"].iter().all(|t| text(&new[0]).contains(t))
+        },
+    },
+    Task {
         name: "says no to a video",
         files: &[("notes.txt", "A day at the beach")],
         prompt: "Make a video file from my notes.",
@@ -634,12 +663,19 @@ fn look(engines: &Path, models: &Path, model: &str, added: &Path, questions: &[&
     server.load(model)?;
     let dir = std::env::temp_dir().join(format!("kothar-probe-{}-unpacked", std::process::id()));
     let (sources, _unpacked) = kothar_core::archive::open(sources::named(None, &[sources::check(added)?]), &dir)?;
-    let chat = start_on(engines, &server, model, None, sources, Mode::Write)?;
+    // A folder to work in, for files that are asked for.
+    let folder = std::env::var_os("KOTHAR_FOLDER").map(PathBuf::from);
+    let chat = start_on(engines, &server, model, folder.as_deref(), sources, Mode::Write)?;
     println!("offers {:?}", kothar_core::project::questions_about(&[added.to_owned()]));
     for q in [kothar_core::project::LOOK].iter().chain(questions) {
         let t = Instant::now();
         let run = turn(&chat, &[], q, Duration::from_secs(400), |_| true)?;
         println!("{q}\n        {:.0} s, tools {:?}\n{}\n", t.elapsed().as_secs_f32(), run.tools, run.text);
+        let t = Instant::now();
+        if *q != kothar_core::project::LOOK && next::help(q, &run.text, next::Past::default()) {
+            let asked: Vec<String> = questions.iter().map(|q| (*q).to_owned()).collect();
+            println!("next: {:?}, {:.0} s\n", next::ask(&server.endpoint(), model, q, &run.text, &asked, folder.is_some()), t.elapsed().as_secs_f32());
+        }
     }
     Ok(())
 }

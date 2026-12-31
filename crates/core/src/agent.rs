@@ -186,6 +186,8 @@ pub struct Agent {
     /// Skills this model was told about, by id.
     known: Mutex<Vec<String>>,
     sources: Mutex<Sources>,
+    /// The last answer was about what happened in the logs.
+    on_logs: AtomicBool,
     /// It works in a folder, and does not only chat.
     tools: bool,
     home: PathBuf,
@@ -372,7 +374,7 @@ impl Agent {
             reader.replies.lock().unwrap().clear();
         });
 
-        let mut agent = Self { shared, child: Mutex::new(child), next: AtomicU64::new(1), session: String::new(), known: Default::default(), sources, tools: cfg.tools, home: cfg.home.clone() };
+        let mut agent = Self { shared, child: Mutex::new(child), next: AtomicU64::new(1), session: String::new(), known: Default::default(), sources, on_logs: AtomicBool::new(false), tools: cfg.tools, home: cfg.home.clone() };
         let short = Some(Duration::from_secs(60));
         agent.request(
             "initialize",
@@ -380,9 +382,11 @@ impl Agent {
                     "clientInfo": { "name": "kothar", "version": env!("CARGO_PKG_VERSION") } }),
             short,
         )?;
+        let mut env = vec![json!({ "name": HOME, "value": real_home }), json!({ "name": format!("{}SET", crate::sandbox::REAL), "value": "1" })];
+        env.extend(crate::sandbox::way_out().into_iter().map(|(k, v)| json!({ "name": format!("{}{k}", crate::sandbox::REAL), "value": v })));
         let servers = if cfg.tools {
             json!([{ "name": "kothar", "command": cfg.helper,
-                     "args": ["file-tools", reach_file, approvals.0], "env": [{ "name": HOME, "value": real_home }] }])
+                     "args": ["file-tools", reach_file, approvals.0], "env": env }])
         } else {
             json!([])
         };
@@ -422,6 +426,7 @@ impl Agent {
         // the question itself.
         let job = on.iter().find_map(|s| Some((s, s.started(asked)?)));
         let about = job.map_or(asked, |j| if j.1.is_empty() { asked } else { j.1 });
+        let mut found = None;
         let from_sources = {
             let mut sources = self.sources.lock().unwrap();
             if self.shared.cut.swap(false, Ordering::Relaxed) {
@@ -432,7 +437,16 @@ impl Agent {
                 (self.shared.on_event)(Event::Context { held: sources.held() });
             }
             brief.splice(0..0, news);
-            if crate::project::by_app(asked) { String::new() } else { sources.related(about) }
+            let names = || if reach.works { crate::tools::files(&reach.root) } else { Vec::new() };
+            let others = || names().into_iter().chain(reach.sources.iter().map(|s| s.name.clone())).filter(|f| !crate::logs::is_log(f) && !crate::formats::is_zip(f)).collect::<Vec<_>>();
+            let by_app = crate::project::by_app(asked);
+            let logs = if by_app || job.is_some() { Vec::new() } else { reach.logs() };
+            let before = self.on_logs.load(Ordering::Relaxed);
+            if !logs.is_empty() && crate::logs::asked(asked, &others(), before) {
+                found = crate::logs::find(&logs);
+            }
+            self.on_logs.store(found.is_some() || by_app && before, Ordering::Relaxed);
+            if by_app || found.is_some() { String::new() } else { sources.related(about) }
         };
         let mut given: Vec<_> = (!earlier.is_empty()).then(|| ("Earlier in this thread".into(), earlier.into())).into_iter().collect();
         given.extend(brief.iter().cloned());
@@ -456,7 +470,7 @@ impl Agent {
         };
 
         let root = &reach.root;
-        let mut places = if reach.works { crate::project::related(root, about, change) } else { String::new() };
+        let mut places = if reach.works && found.is_none() { crate::project::related(root, about, change) } else { String::new() };
         let unread = crate::project::unread_note(&format!("{places}{from_sources}"));
         let mut whole = false;
         if unread.is_none() && on.iter().any(|s| s.reads) && (first || job.is_some_and(|j| j.0.reads)) {
@@ -489,8 +503,31 @@ impl Agent {
             let lines = crate::project::only_in_one(&crate::project::parts(&places));
             before.extend((!lines.is_empty()).then(|| (String::new(), lines)));
         }
+        if !change && !whole && !places.is_empty() {
+            before.push((String::new(), format!(
+                "These places in the project may matter. They are parts of files. If they do not answer the question, use search_files or read_file before you answer.\n{places}"
+            )));
+        }
+        if let Some(f) = &found {
+            let details = f.details();
+            given.push(("Problems in the logs, counted by Kothar".into(), details.clone()));
+            before.push((String::new(), format!("What is in the logs. The app counted this, so it is complete and right:\n{details}")));
+        }
         let mut text = with_skills(earlier, &before, asked);
-        if change {
+        if found.is_some() {
+            text += if tool == "write_file" {
+                "\n\n(Added by the app: everything for this is above, so read no logs. Call write_file once. If the user named no kind of file, make a .pdf. \
+                 The content is Markdown: a title, then a summary of three to six sentences with the causes, the counts and the times, and then a line with only [[log table]]. \
+                 The app puts the full list with every date, time, file and line in that place, so do not write the list yourself.)"
+            } else {
+                "\n\n(Added by the app: answer exactly this question now, from the problems above. Do not say again what the user added. Go through the problems one by one, the most \
+                 important first: what happened, how often, at which times, and the cause. Give the numbers, times and file names as they are above. \
+                 Problems with different causes are separate: do not connect them. Say what is certain, and what is only likely. End with what to do about each one.)"
+            };
+        } else if let Some(made) = self.made_so_far(asked).filter(|_| !crate::project::by_app(asked)) {
+            text += &made;
+        }
+        if change && found.is_none() {
             // Small models that can already see the text like to answer
             // with a new text, and say that it is done.
             text += "\n\n(Added by the app: ";
@@ -511,11 +548,6 @@ impl Agent {
             text += ")";
         } else if whole {
             text += "\n\n(Added by the app: the files are above, so do not search for them. Answer here in the chat, and change no file.)";
-        } else if !places.is_empty() {
-            text += &format!(
-                "\n\n(Added by the app: these places in the project may matter. They are parts of files. \
-                 If they do not answer the question, use search_files or read_file before you answer.)\n{places}"
-            );
         }
         if !crate::project::by_app(asked) {
             text += match (mode, wants) {
@@ -623,6 +655,23 @@ impl Agent {
             (self.shared.on_event)(Event::Note { text: note.into() });
         }
         Ok(())
+    }
+
+    /// "Where is the file?" is about what this chat made, or did not make.
+    fn made_so_far(&self, asked: &str) -> Option<String> {
+        let lower = asked.to_lowercase();
+        let has = |all: &[&str]| lower.split(|c: char| !c.is_alphanumeric()).any(|w| all.contains(&w));
+        if !(has(&["where", "find", "see", "open", "got"]) && has(&["file", "files", "pdf", "report", "document", "excel", "spreadsheet", "csv"])) {
+            return None;
+        }
+        let made = self.shared.made.lock().unwrap();
+        let names: Vec<String> = made.iter().filter(|p| p.exists()).map(|p| p.display().to_string()).collect();
+        Some(if names.is_empty() {
+            "\n\n(Added by the app: Kothar has made no file in this chat yet. If the user means a file they asked you for, say plainly that it was not made, and offer to make it now. \
+             Name another file only if it is clear that they mean that one.)".into()
+        } else {
+            format!("\n\n(Added by the app: Kothar made these files in this chat: {}. The user can open them under Made here.)", names.join(", "))
+        })
     }
 
     fn request(&self, method: &str, params: Value, limit: Option<Duration>) -> Result<Value> {
@@ -947,7 +996,7 @@ pub(crate) fn with_skills(earlier: &str, brief: &[(String, String)], asked: &str
         return format!("{earlier}{asked}");
     }
     let brief: Vec<&str> = brief.iter().map(|b| b.1.as_str()).collect();
-    format!("(Added by the app)\n{}\n(End of what the app added)\n\n{earlier}{asked}", brief.join("\n"))
+    format!("(Looked up by the app. The user did not write or add this now, so do not describe it.)\n{}\n(End of what the app looked up)\n\n{earlier}{asked}", brief.join("\n"))
 }
 
 /// A tool call in a few words.

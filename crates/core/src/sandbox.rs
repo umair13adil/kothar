@@ -2,7 +2,8 @@
 //! ProcessContainer on Windows (Bubblewrap on Linux, for development).
 //!
 //! The command can read and write the thread's folder and a private temporary
-//! folder, and read the system's programs. Nothing else, and no network.
+//! folder, and read the system's programs. Nothing else, and no network, except
+//! for an install of packages.
 
 use anyhow::{bail, Result};
 use mxc_sdk::v1::{
@@ -28,10 +29,25 @@ pub fn check() -> Result<()> {
 }
 
 pub fn run(folder: &Path, command: &str, timeout_secs: u32) -> Result<Output> {
+    start(folder, command, timeout_secs, false)
+}
+
+/// The same with the internet, but still without this computer's own servers.
+/// Only for lines that Kothar wrote itself, in `install.rs`.
+pub fn install(folder: &Path, what: &crate::install::Install, timeout_secs: u32) -> Result<Output> {
+    start(folder, &what.command(folder), timeout_secs, true)
+}
+
+fn start(folder: &Path, command: &str, timeout_secs: u32, internet: bool) -> Result<Output> {
     let tmp = scratch()?;
     let tmp_text = tmp.0.to_string_lossy().into_owned();
     let folder = folder.to_string_lossy().into_owned();
-    let env = environment(&tmp_text);
+    let tools = Programs::find(Path::new(&folder), &tmp.0);
+    let mut env = environment(&tmp_text, &tools);
+    if internet {
+        // In some offices nothing gets out without these.
+        env.extend(way_out());
+    }
 
     let mut readonly = v1::policy::filesystem::available_tools_policy(Some(&env), Default::default()).readonly_paths;
     for extra in SYSTEM_PATHS {
@@ -39,6 +55,7 @@ pub fn run(folder: &Path, command: &str, timeout_secs: u32) -> Result<Output> {
             readonly.push((*extra).to_owned());
         }
     }
+    readonly.extend(tools.read.iter().map(|p| p.to_string_lossy().into_owned()));
 
     let request = ContainerRequest {
         filesystem: Some(FilesystemPolicy {
@@ -46,7 +63,7 @@ pub fn run(folder: &Path, command: &str, timeout_secs: u32) -> Result<Output> {
             readonly_paths: readonly,
             ..Default::default()
         }),
-        network: Some(no_network()),
+        network: Some(network(internet)),
         // Off by default, and then most Windows programs cannot even start.
         // The clipboard, other programs' windows and typing stay blocked.
         ui: cfg!(windows).then(|| UiPolicy { disable: false, ..Default::default() }),
@@ -68,9 +85,9 @@ pub fn run(folder: &Path, command: &str, timeout_secs: u32) -> Result<Output> {
     Ok(Output { code, text })
 }
 
-fn no_network() -> NetworkPolicy {
+fn network(internet: bool) -> NetworkPolicy {
     let mut egress = NetworkEgressPolicy::default();
-    egress.default = Some(NetworkAction::Deny);
+    egress.default = Some(if internet { NetworkAction::Allow } else { NetworkAction::Deny });
     let mut ingress = NetworkIngressPolicy::default();
     ingress.default = Some(NetworkAction::Deny);
     ingress.host_loopback = Some(NetworkAction::Deny);
@@ -94,7 +111,7 @@ fn shell_line(command: &str) -> String {
 
 /// Only what programs need to start. The app's own environment holds the
 /// model server's key, and the user's may hold others.
-fn environment(tmp: &str) -> Vec<(String, String)> {
+fn environment(tmp: &str, tools: &Programs) -> Vec<(String, String)> {
     const KEEP: &[&str] = &[
         "PATH", "LANG", "LC_ALL", "SystemRoot", "SystemDrive", "windir", "ComSpec", "PATHEXT",
         "ProgramFiles", "ProgramData", "NUMBER_OF_PROCESSORS", "PROCESSOR_ARCHITECTURE",
@@ -105,11 +122,103 @@ fn environment(tmp: &str) -> Vec<(String, String)> {
     for name in ["TMPDIR", "TEMP", "TMP", "HOME"] {
         env.push((name.into(), tmp.into()));
     }
+    if let Ok(path) = std::env::join_paths(&tools.path) {
+        env.retain(|(k, _)| !k.eq_ignore_ascii_case("PATH"));
+        env.push(("PATH".into(), path.to_string_lossy().into_owned()));
+    }
+    if let Some(venv) = &tools.venv {
+        env.push(("VIRTUAL_ENV".into(), venv.to_string_lossy().into_owned()));
+    }
     if cfg!(windows) {
         // Windows refuses to start a contained program without this one.
         env.push(("LOCALAPPDATA".into(), tmp.into()));
     }
     env
+}
+
+/// Where Python and Node are. An app that is started from the Finder knows
+/// only the system's own folders, and not Homebrew, pyenv or a venv.
+struct Programs {
+    path: Vec<PathBuf>,
+    /// Outside of the system's folders, and only to read.
+    read: Vec<PathBuf>,
+    venv: Option<PathBuf>,
+}
+
+impl Programs {
+    fn find(folder: &Path, tmp: &Path) -> Self {
+        let bin = if cfg!(windows) { "Scripts" } else { "bin" };
+        let mut path = Vec::new();
+        let venv = [".venv", "venv"].iter().map(|v| folder.join(v)).find(|v| v.join("pyvenv.cfg").is_file());
+        path.extend(venv.as_ref().map(|v| v.join(bin)));
+        path.extend(std::env::var_os("PATH").iter().flat_map(std::env::split_paths));
+        let mut read = Vec::new();
+        if cfg!(unix) {
+            path.extend(["/opt/homebrew/bin", "/usr/local/bin", "/usr/local/go/bin"].map(PathBuf::from));
+            // python.org puts it here.
+            let framework = PathBuf::from("/Library/Frameworks/Python.framework/Versions/Current");
+            if framework.is_dir() {
+                path.push(framework.join("bin"));
+                read.push("/Library/Frameworks/Python.framework".into());
+            }
+            // Only the folders with the programs. Next to them can be keys.
+            let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
+            for all in [".pyenv/versions", ".local/share/uv/python", ".nvm/versions/node"] {
+                let all = home.join(all);
+                let newest = std::fs::read_dir(&all).into_iter().flatten().flatten().map(|d| d.path()).filter(|p| p.join("bin").is_dir()).max_by_key(|p| version(p));
+                if let Some(n) = newest {
+                    path.push(n.join("bin"));
+                    // All versions, because a venv can use an older one.
+                    read.push(all);
+                }
+            }
+            // Models write "python", and a Mac has only "python3".
+            let has = |name: &str| path.iter().map(|d| d.join(name)).find(|p| p.is_file());
+            if let (None, Some(three)) = (has("python"), has("python3")) {
+                let own = tmp.join("programs");
+                if std::fs::create_dir(&own).is_ok() && link(&three, &own.join("python")) {
+                    path.push(own);
+                }
+            }
+        }
+        let mut seen = std::collections::HashSet::new();
+        path.retain(|p| p.is_dir() && seen.insert(p.clone()));
+        Self { path, read, venv }
+    }
+}
+
+#[cfg(unix)]
+fn link(from: &Path, to: &Path) -> bool {
+    // A small script, because Python looks for its libraries next to a link.
+    use std::os::unix::fs::PermissionsExt;
+    let text = format!("#!/bin/sh\nexec '{}' \"$@\"\n", from.display());
+    std::fs::write(to, text).is_ok() && std::fs::set_permissions(to, std::fs::Permissions::from_mode(0o755)).is_ok()
+}
+
+#[cfg(not(unix))]
+fn link(_: &Path, _: &Path) -> bool {
+    false
+}
+
+/// So that 3.12 comes after 3.9.
+fn version(path: &Path) -> Vec<u32> {
+    let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+    name.split(|c: char| !c.is_ascii_digit()).filter_map(|n| n.parse().ok()).collect()
+}
+
+/// The agent gets a proxy that is not there, so that it stays offline. The
+/// real one reaches the file tools under a name with this in front.
+pub const REAL: &str = "KOTHAR_REAL_";
+
+/// The proxy and certificates of this computer, if it needs any.
+pub fn way_out() -> Vec<(String, String)> {
+    const OUT: &[&str] = &["HTTPS_PROXY", "HTTP_PROXY", "NO_PROXY", "SSL_CERT_FILE", "PIP_CERT", "NODE_EXTRA_CA_CERTS"];
+    let given = std::env::var_os(format!("{REAL}SET")).is_some();
+    let get = |name: &&str| {
+        let from = if given { format!("{REAL}{name}") } else { (*name).to_owned() };
+        Some(((*name).to_owned(), std::env::var(from).ok()?))
+    };
+    OUT.iter().filter_map(get).collect()
 }
 
 struct Scratch(PathBuf);
@@ -127,4 +236,21 @@ fn scratch() -> Result<Scratch> {
     let dir = std::fs::canonicalize(std::env::temp_dir())?.join(format!("kothar-{name}"));
     std::fs::create_dir(&dir)?;
     Ok(Scratch(crate::tools::plain(dir)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn finds_the_venv_of_a_project_first() {
+        let t = tempfile::tempdir().unwrap();
+        let bin = t.path().join(".venv").join(if cfg!(windows) { "Scripts" } else { "bin" });
+        std::fs::create_dir_all(&bin).unwrap();
+        assert!(Programs::find(t.path(), t.path()).venv.is_none());
+        std::fs::write(t.path().join(".venv/pyvenv.cfg"), "home = /usr/bin").unwrap();
+        let p = Programs::find(t.path(), t.path());
+        assert_eq!((p.path.first(), p.venv), (Some(&bin), Some(t.path().join(".venv"))));
+        assert!(version(Path::new("3.12.1")) > version(Path::new("3.9.20")));
+    }
 }

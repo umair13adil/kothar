@@ -16,6 +16,6 @@ Make the tests of the project pass by repairing the code.
 3. Repair the code with the smallest change that is right.
 4. Run the tests again. Go on until they pass, or until you have tried three times.
 
-Never delete, skip or weaken a test to make it pass. If the test itself is wrong, say why and stop. Commands have no internet, so nothing can be installed: if something is missing, say what the user has to install.
+Never delete, skip or weaken a test to make it pass. If the test itself is wrong, say why and stop. If a package is missing, install it with pip install or npm install and its name, as a command of its own. Other commands have no internet.
 
 At the end say what was wrong, what you changed, and what the last test run said.

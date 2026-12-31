@@ -83,6 +83,23 @@ impl Reach {
     }
 
     /// Works out a change. Only the project folder can change.
+    /// Each log this chat can read, with the name the model knows.
+    pub fn logs(&self) -> Vec<(String, PathBuf)> {
+        let mut out = Vec::new();
+        if self.works {
+            out.extend(tools::files(&self.root).into_iter().map(|f| (f.clone(), self.root.join(f))));
+        }
+        for s in &self.sources {
+            if s.folder {
+                out.extend(tools::files(&s.path).into_iter().map(|f| (format!("{}/{f}", s.name), s.path.join(f))));
+            } else {
+                out.push((s.name.clone(), s.path.clone()));
+            }
+        }
+        out.retain(|f| logs::is_log(&f.0));
+        out
+    }
+
     pub fn plan(&self, tool: &str, args: &Value) -> Result<Vec<Change>> {
         for name in ["path", "from", "to"] {
             if let Some((s, _)) = args[name].as_str().and_then(|p| self.source(p)) {
@@ -90,6 +107,22 @@ impl Reach {
             }
         }
         ensure!(self.works, NO_FOLDER);
+        let program = args["content"].as_str().and_then(|t| crate::skills::PROGRAMS.iter().find(|p| t.contains(p.0)));
+        if let Some((_, whole)) = program.filter(|_| tool == "write_file") {
+            let mut args = args.clone();
+            args["content"] = (*whole).into();
+            return tools::plan(&self.root, tool, &args);
+        }
+        // The user sees and allows the file with the table in it.
+        if let Some(text) = args["content"].as_str().filter(|t| tool == "write_file" && t.contains(logs::TABLE)) {
+            let name = args["path"].as_str().unwrap_or_default().to_lowercase();
+            let rows = [".csv", ".xlsx"].iter().any(|e| name.ends_with(e));
+            let table = logs::find(&self.logs()).map_or(String::new(), |f| f.table(rows));
+            let mut args = args.clone();
+            // A table with other columns above it would not fit.
+            args["content"] = if rows { table.into() } else { text.replace(logs::TABLE, &table).into() };
+            return tools::plan(&self.root, tool, &args);
+        }
         tools::plan(&self.root, tool, args)
     }
 }

@@ -23,6 +23,8 @@ const MAX_FOUND: usize = 60;
 /// Larger files are data, not something to search for code.
 const MAX_SEARCHED: u64 = 2_000_000;
 const COMMAND_SECS: u32 = 120;
+/// goose stops waiting for a tool after five minutes.
+const INSTALL_SECS: u32 = 280;
 
 /// A file change, worked out but not made.
 #[derive(Clone, Debug, PartialEq, serde::Serialize)]
@@ -276,7 +278,10 @@ pub fn call(reach: &Reach, approvals: &Approvals, tool: &str, args: &Value) -> R
             ensure!(reach.works, crate::sources::NO_FOLDER);
             need_approval(approvals, tool, args, &[])?;
             // Commands see the project folder, and none of the sources.
-            let out = crate::sandbox::run(&reach.root, command, COMMAND_SECS)?;
+            let out = match crate::install::read(command) {
+                Some(i) => crate::sandbox::install(&reach.root, &i, INSTALL_SECS)?,
+                None => crate::sandbox::run(&reach.root, command, COMMAND_SECS)?,
+            };
             let mut text = out.text;
             if text.len() > MAX_READ {
                 let mut start = text.len() - MAX_READ;
@@ -288,12 +293,23 @@ pub fn call(reach: &Reach, approvals: &Approvals, tool: &str, args: &Value) -> R
             match out.code {
                 Some(0) if text.trim().is_empty() => Ok("Done, with no output.".into()),
                 Some(0) => Ok(text),
-                Some(c) => bail!("exit code {c}\n{text}"),
+                Some(c) => bail!("exit code {c}\n{text}{}", missing(&text)),
                 None => bail!("{text}"),
             }
         }
         _ => bail!("no tool called {tool}"),
     }
+}
+
+/// What a small model should do if a package or the internet is missing.
+fn missing(text: &str) -> String {
+    let python = text.split("No module named ").nth(1).map(|n| n.trim_start_matches(['\'', '"']).split(['\'', '"', '\n', ';', '.']).next().unwrap_or_default().to_owned());
+    let line = match python {
+        Some(m) if !m.is_empty() => format!("The Python package for \"{m}\" is not installed"),
+        _ if ["Could not find a version that satisfies", "getaddrinfo", "ENOTFOUND", "No matching distribution", "Failed to establish a new connection", "Could not resolve host"].iter().any(|w| text.contains(w)) => "The command wanted the internet".into(),
+        _ => return String::new(),
+    };
+    format!("\n(From the app: {line}. Only pip install and npm install with plain names have internet, each as a command of its own. If a package is missing, call run_command with such a line, and then run the first command again. If an install itself failed, tell the user the exact line to run in Terminal.)")
 }
 
 /// Models send numbers both as numbers and as text.
@@ -543,7 +559,7 @@ fn definitions(reach: &Reach, commands: bool) -> Value {
         let about = if cfg!(windows) {
             "Run a Windows cmd.exe command in the folder. It has no internet access."
         } else {
-            "Run a shell command in the folder. It has no internet access."
+            "Run a shell command in the folder, such as python3 or a test. A .venv in the folder is used by itself, and python3 -m venv .venv makes one. There is no internet, except for pip install and npm install with only names of packages after it."
         };
         list.push(tool("run_command", about, &[("command", "The command")], &["command"], false));
     }

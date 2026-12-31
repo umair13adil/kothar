@@ -11,7 +11,8 @@ use std::path::Path;
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Proposal {
     Files { tool: String, changes: Vec<Change> },
-    Command { command: String },
+    /// `internet` only for an install that Kothar itself runs.
+    Command { command: String, internet: bool },
 }
 
 /// What the user lets a chat do. It can change at any time, also while the
@@ -92,7 +93,11 @@ pub fn decide(reach: &Reach, mode: Mode, access: Access, tool: &str, args: &Valu
         },
         // Also in Auto: Kothar cannot undo what a command does.
         "run_command" => match args["command"].as_str() {
-            Some(c) => Decision::Ask(Proposal::Command { command: c.into() }),
+            Some(c) => Decision::Ask(match crate::install::read(c) {
+                // The user sees the line that really runs.
+                Some(i) => Proposal::Command { command: i.command(&reach.root), internet: true },
+                None => Proposal::Command { command: c.into(), internet: false },
+            }),
             None => Decision::Refuse,
         },
         _ => Decision::Refuse,

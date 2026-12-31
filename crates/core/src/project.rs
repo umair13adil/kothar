@@ -37,7 +37,7 @@ pub struct Skill {
 }
 
 /// Asked by the app when the user drops something on a chat.
-pub const LOOK: &str = "In two to four short sentences: what did the user just add, and what stands out in it? \
+pub const LOOK: &str = "I just added something to this chat. In two to four short sentences: what is it, and what stands out in it? \
     Use only what the app gave you above, with its numbers. Do not open files, and do not offer help.";
 
 /// The app asks this, and not the user.
@@ -580,7 +580,7 @@ pub fn asks_for_a_file(question: &str) -> bool {
         "build", "convert", "create", "do", "export", "generate", "get", "give", "make", "need", "prepare", "produce", "provide", "put", "save", "send", "turn",
         "want", "write",
     ];
-    let kinds = ["file", "files", "pdf", "docx", "word", "xlsx", "excel", "spreadsheet", "csv", "md", "markdown", "html", "svg", "txt", "json"];
+    let kinds = ["file", "files", "pdf", "docx", "word", "xlsx", "excel", "spreadsheet", "csv", "md", "markdown", "html", "svg", "txt", "json", "report"];
     let asks = ["how", "what", "why", "where", "which", "who", "when", "does", "is", "are", "explain"];
     if by_app(question) || asks.contains(words.first().unwrap_or(&"")) || !words.iter().any(|w| makes.contains(w)) {
         return false;

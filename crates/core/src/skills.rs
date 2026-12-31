@@ -117,6 +117,7 @@ const GALLERY: &[&str] = &[
     include_str!("../../../skills/code-reviewer/SKILL.md"),
     include_str!("../../../skills/file-namer/SKILL.md"),
     include_str!("../../../skills/test-fixer/SKILL.md"),
+    include_str!("../../../skills/agent-readable-logs/SKILL.md"),
     include_str!("../../../skills/contract-reader/SKILL.md"),
     include_str!("../../../skills/plain-words/SKILL.md"),
     include_str!("../../../skills/compare-documents/SKILL.md"),
@@ -124,6 +125,11 @@ const GALLERY: &[&str] = &[
     include_str!("../../../skills/email-writer/SKILL.md"),
     include_str!("../../../skills/quote-finder/SKILL.md"),
 ];
+
+/// Programs that come with a skill of the gallery. A model writes the name
+/// into a new file, and Kothar puts the program there. The user sees it whole
+/// and allows it, as with any file.
+pub const PROGRAMS: &[(&str, &str)] = &[("[[logs script]]", include_str!("../../../skills/agent-readable-logs/logs.py"))];
 
 /// The user's own first, then the gallery.
 pub fn all(own: &Path) -> Vec<Skill> {
@@ -500,7 +506,7 @@ mod tests {
         assert_eq!(all[0].started("What do I owe?"), None);
         assert_eq!(all[0].started("Rename the invoices by date and sendé"), None);
         let runs: Vec<_> = all.iter().filter(|s| s.access.commands).map(|s| s.id.as_str()).collect();
-        assert_eq!(runs, ["test-fixer"]);
+        assert_eq!(runs, ["test-fixer", "agent-readable-logs"]);
     }
 
     #[test]
