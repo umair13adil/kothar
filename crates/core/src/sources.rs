@@ -4,7 +4,7 @@
 //! nothing is left behind when one is taken away.
 
 use crate::tools::{self, Change};
-use crate::{documents, project};
+use crate::{archive, documents, formats, logs, project};
 use anyhow::{bail, ensure, Context, Result};
 use serde_json::Value;
 use std::collections::HashMap;
@@ -21,6 +21,16 @@ pub struct Source {
     pub name: String,
     pub path: PathBuf,
     pub folder: bool,
+    /// The zip that `path` was unpacked from.
+    #[serde(default)]
+    pub zip: Option<PathBuf>,
+}
+
+impl Source {
+    /// Where the user has it.
+    pub fn place(&self) -> &Path {
+        self.zip.as_ref().unwrap_or(&self.path)
+    }
 }
 
 /// Everything the file tools can open.
@@ -99,7 +109,7 @@ pub fn named(root: Option<&Path>, paths: &[PathBuf]) -> Vec<Source> {
             })
             .find(|n| !out.iter().any(|s| s.name.eq_ignore_ascii_case(n)) && !root.is_some_and(|r| r.join(n).exists()))
             .expect("some number is free");
-        out.push(Source { name, path: path.clone(), folder });
+        out.push(Source { name, path: path.clone(), folder, zip: None });
     }
     out
 }
@@ -117,17 +127,12 @@ pub fn check(path: &Path) -> Result<PathBuf> {
         return Ok(real);
     }
     ensure!(real.is_file(), "{name} is not a file or a folder.");
-    let known = real.to_string_lossy();
-    if documents::is_document(&known) {
+    if formats::is_zip(&real.to_string_lossy()) {
+        archive::check(&real)?;
         return Ok(real);
     }
-    let mut start = vec![0; 4_096];
-    let n = std::fs::File::open(&real).and_then(|mut f| std::io::Read::read(&mut f, &mut start)).with_context(|| format!("Kothar may not open {name}."))?;
-    let text = match std::str::from_utf8(&start[..n]) {
-        Ok(_) => true,
-        Err(e) => e.error_len().is_none(), // Cut in the middle of a letter.
-    };
-    ensure!(!documents::is_closed(&known) && text && !start[..n].contains(&0), "Kothar can't read this kind of file yet: {name}.");
+    let opens = formats::opens(&real).with_context(|| format!("Kothar may not open {name}."))?;
+    ensure!(opens, "Kothar can't read this kind of file yet: {name}.");
     Ok(real)
 }
 
@@ -210,11 +215,11 @@ impl Sources {
                     (format!("{}\n{more}", project::cut(t, most[i])), false, None)
                 }
             };
-            self.held.push(Held { path: s.path.clone(), tokens: crate::steps::tokens(&body), whole, problem });
+            self.held.push(Held { path: s.place().to_owned(), tokens: crate::steps::tokens(&body), whole, problem });
             if self.seen.get(&s.name) == Some(&now[i]) {
                 continue;
             }
-            let what = if s.folder { "a folder the user added for reading. These are its files" } else { "a file the user added for reading" };
+            let what = if s.zip.is_some() { "a zip file the user added for reading. These are the files in it" } else if s.folder { "a folder the user added for reading. These are its files" } else { "a file the user added for reading" };
             let again = if first { "" } else { ", as it is now. It changed since you saw it" };
             out.push((format!("{TITLE}{}", s.name), format!("--- {} ({what}{again}) ---\n{body}\n", s.name)));
         }
@@ -234,7 +239,7 @@ impl Sources {
                     continue;
                 }
                 files.extend(tools::files(&s.path).into_iter().map(|f| (format!("{}/{f}", s.name), s.path.join(f))));
-            } else if !self.held.iter().any(|h| h.path == s.path && h.whole) {
+            } else if !self.held.iter().any(|h| h.path == s.place() && h.whole) {
                 files.push((s.name.clone(), s.path.clone()));
             }
         }
@@ -251,7 +256,11 @@ fn text(s: &Source) -> Result<String, String> {
         if !s.path.is_dir() {
             return Err("This folder is not there any more.".into());
         }
-        return Ok(if files.is_empty() { "The folder is empty.".into() } else { project::cut(&project::outline(&files), 1_500) });
+        if files.is_empty() {
+            return Ok("The folder is empty.".into());
+        }
+        let paths: Vec<_> = files.iter().map(|f| (format!("{}/{f}", s.name), s.path.join(f))).collect();
+        return Ok(format!("{}\n{}", project::cut(&project::outline(&files), 1_500), logs::facts(&paths)));
     }
     let name = s.path.to_string_lossy();
     if !s.path.is_file() {
@@ -264,7 +273,8 @@ fn text(s: &Source) -> Result<String, String> {
     if s.path.metadata().is_ok_and(|m| m.len() > 5_000_000) {
         return Err("This file is too large to keep in memory. Look for words in it with search_files.".into());
     }
-    std::fs::read_to_string(&s.path).map_err(|_| "Kothar can't read this file as text.".into())
+    let text = std::fs::read_to_string(&s.path).map_err(|_| "Kothar can't read this file as text.".to_owned())?;
+    Ok(format!("{}{}", logs::facts(&[(s.name.clone(), s.path.clone())]), tools::folded(&text)))
 }
 
 #[cfg(test)]

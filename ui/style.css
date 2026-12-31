@@ -290,15 +290,15 @@ dialog::backdrop { background: rgb(15 47 70 / 0.6); }
 #loader-what { font-size: 17px; line-height: 1.3; overflow-wrap: anywhere; }
 #loader-note { margin-top: 4px; font-variant-numeric: tabular-nums; }
 #carving { flex: none; width: 76px; height: 76px; padding: 13px; border-radius: 26px; background: var(--main); }
-#carving svg { display: block; width: 100%; height: 100%; overflow: visible; }
-#carving path { fill: var(--on-main); transform-box: fill-box; }
-#carving .ghost { opacity: 0.18; }
-#carving .cut { animation: carve0 2.7s cubic-bezier(0.2, 0.9, 0.3, 1) infinite; transform-origin: 50% 0; }
-#carving .cut1 { animation-name: carve1; transform-origin: 100% 0; }
-#carving .cut2 { animation-name: carve2; transform-origin: 100% 100%; }
-#carving .chip-off { animation: chip 2.7s ease-out infinite; opacity: 0; }
-#carving .chip-off.cut1 { animation-delay: 0.54s; }
-#carving .chip-off.cut2 { animation-delay: 1.08s; }
+.carving svg { display: block; width: 100%; height: 100%; overflow: visible; }
+.carving path { fill: var(--on-main); transform-box: fill-box; }
+.carving .ghost { opacity: 0.18; }
+.carving .cut { animation: carve0 2.7s cubic-bezier(0.2, 0.9, 0.3, 1) infinite; transform-origin: 50% 0; }
+.carving .cut1 { animation-name: carve1; transform-origin: 100% 0; }
+.carving .cut2 { animation-name: carve2; transform-origin: 100% 100%; }
+.carving .chip-off { animation: chip 2.7s ease-out infinite; opacity: 0; }
+.carving .chip-off.cut1 { animation-delay: 0.54s; }
+.carving .chip-off.cut2 { animation-delay: 1.08s; }
 @keyframes carve0 { 0% { transform: scale(1, 0); } 18%, 88% { transform: none; opacity: 1; } 98%, 100% { transform: none; opacity: 0; } }
 @keyframes carve1 { 0%, 20% { transform: scale(0); } 38%, 88% { transform: none; opacity: 1; } 98%, 100% { transform: none; opacity: 0; } }
 @keyframes carve2 { 0%, 40% { transform: scale(0); } 58%, 88% { transform: none; opacity: 1; } 98%, 100% { transform: none; opacity: 0; } }
@@ -307,5 +307,32 @@ dialog::backdrop { background: rgb(15 47 70 / 0.6); }
 #send.loading::before { content: ""; position: absolute; inset: 0 auto 0 0; width: 60%; background: linear-gradient(90deg, transparent, var(--coral), transparent); animation: sweep 1.5s ease-in-out infinite; opacity: 0.8; }
 @keyframes sweep { from { transform: translateX(-110%); } to { transform: translateX(280%); } }
 @media (prefers-reduced-motion: reduce) {
-  #carving .cut, #carving .chip-off, #send.loading::before { animation: none; }
+  .carving .cut, .carving .chip-off, #send.loading::before { animation: none; }
 }
+
+/* An answer on its way */
+#working { display: flex; align-items: center; gap: 14px; margin-top: 16px; padding: 10px 24px 10px 10px; border-radius: 30px; background: var(--surface); width: fit-content; max-width: 100%; }
+#working-mark { flex: none; width: 44px; height: 44px; padding: 8px; border-radius: 16px; background: var(--main); }
+#working-what { font-weight: 600; line-height: 1.35; overflow-wrap: anywhere; font-variant-numeric: tabular-nums; }
+#working-note { font-size: 14px; line-height: 1.35; }
+
+/* Files that were made */
+.made-row { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-top: 12px; }
+.made-row > div { flex: 1 1 240px; min-width: 0; }
+.made-row b, .made-row span { display: block; overflow-wrap: anywhere; }
+.made-row span { font-size: 14px; color: var(--muted); }
+#made .row { gap: 0; margin: 4px 0 0 -10px; }
+#made .tint { background: var(--surface); margin-right: 4px; }
+#made-all { display: flex; flex-direction: column; gap: 10px; }
+#made-all .folder { background: transparent; }
+#formats-open { align-self: flex-start; padding: 0 4px; height: 38px; text-decoration: underline; }
+#formats-dialog { width: 680px; }
+#formats-search { width: 100%; height: 46px; margin: 14px 0 4px; padding: 0 20px; background: var(--ground); color: var(--ink); }
+#formats-list h3 { margin: 16px 0 6px; font-size: 16px; }
+.format { display: flex; align-items: center; gap: 12px; padding: 7px 0; }
+.format > div { flex: 1; min-width: 0; }
+.format div span { display: block; font-size: 14px; color: var(--muted); overflow-wrap: anywhere; }
+.format button { height: 38px; padding: 0 16px; flex: none; }
+.format .using { flex: none; font-size: 14px; }
+#support-dialog p, #support-dialog .tile { margin-top: 12px; }
+#support-dialog .tile { background: var(--ground); color: var(--ink); }

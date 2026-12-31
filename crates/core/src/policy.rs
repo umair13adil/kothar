@@ -80,7 +80,9 @@ pub fn decide(reach: &Reach, mode: Mode, access: Access, tool: &str, args: &Valu
         },
         "write_file" | "edit_file" | "move_file" => match reach.plan(tool, args) {
             Ok(changes) => {
-                let go = mode == Mode::Auto && !changes.iter().any(|c| hidden(&reach.root, &c.path));
+                // A new document in place of an old one loses its pictures and look.
+                let over = |c: &Change| c.before.is_some() && crate::make::is_made(&c.path.to_string_lossy());
+                let go = mode == Mode::Auto && !changes.iter().any(|c| hidden(&reach.root, &c.path) || over(c));
                 let proposal = Proposal::Files { tool: tool.into(), changes };
                 if go { Decision::Go(proposal) } else { Decision::Ask(proposal) }
             }

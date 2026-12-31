@@ -16,6 +16,7 @@
   <button id="to-map" class="soft" aria-pressed="false" hidden>Map</button>
   <button id="download" class="soft" hidden></button>
   <button id="to-threads" class="soft">Threads</button>
+  <button id="to-files" class="soft">Files</button>
   <button id="to-skills" class="soft">Skills</button>
   <button id="to-models" class="soft">Models</button>
 </header>
@@ -63,10 +64,13 @@
   <p id="where" class="muted"></p>
   <div id="chat" role="log" aria-live="polite"></div>
   <div id="loader" role="status" hidden>
-    <div id="carving" aria-hidden="true"></div>
+    <div id="carving" class="carving" aria-hidden="true"></div>
     <div><p id="loader-what" class="name"></p><p id="loader-note" class="muted"></p></div>
   </div>
-  <p id="working" class="muted" role="status" hidden></p>
+  <div id="working" hidden>
+    <div id="working-mark" class="carving" aria-hidden="true"></div>
+    <div><p id="working-what" role="status"></p><p id="working-note" class="muted"></p></div>
+  </div>
 </main>
 <form id="composer">
   <div id="chips" role="group" aria-label="Skills in this thread"></div>
@@ -91,12 +95,15 @@
       <span>This chat remembers where they are and reads them fresh each time. Nothing is copied.</span>
       <div class="row"><button id="add-files" class="tint">Add files</button><button id="add-folder" class="tint">Add a folder</button></div>
     </div>
+    <h3 id="made-what" hidden>Made here</h3>
+    <ul id="made" hidden></ul>
     <h3>This chat can reach</h3>
     <ul id="reach-folder"></ul>
     <ul id="reach-sources" aria-label="For reading"></ul>
     <h3 id="reach-skills-what" hidden>Skills</h3>
     <ul id="reach-skills"></ul>
     <details id="looked" hidden><summary id="looked-what"></summary><ul id="looked-list"></ul></details>
+    <button id="formats-open" class="plain">What files can Kothar open?</button>
     <p class="muted">Nothing else of yours is open to this chat, and it can't go online.</p>
   </div>
   <div id="map-box">
@@ -111,6 +118,12 @@
   <input id="search" type="search" placeholder="Search all threads" aria-label="Search all threads">
   <div id="threads-problem" role="alert"></div>
   <div id="found" aria-live="polite"></div>
+</main>
+
+<main id="files" class="page" hidden>
+  <div class="top"><div><h1>Files</h1><p class="muted">What your chats made. The files are in your own folders, and stay there if you delete a chat.</p></div><button id="formats-open-2" class="soft">File types</button></div>
+  <div id="files-problem" role="alert"></div>
+  <div id="made-all"></div>
 </main>
 
 <main id="skills" class="page wide" hidden>
@@ -151,6 +164,20 @@
   </form>
 </dialog>
 
+<dialog id="formats-dialog" class="card" aria-labelledby="formats-title">
+  <div class="top"><h2 id="formats-title">What files can Kothar open?</h2><button id="formats-close" class="plain">Close</button></div>
+  <p>Anything that is plain text opens, whatever its ending. These are the kinds people ask about.</p>
+  <input id="formats-search" type="search" placeholder="Search, such as pdf or video" aria-label="Search file types">
+  <div id="formats-list"></div>
+</dialog>
+
+<dialog id="support-dialog" class="card" aria-labelledby="support-title">
+  <h2 id="support-title"></h2>
+  <p id="support-what"></p>
+  <div class="tile">You can ask the developer for it. This opens GitHub in your browser with the request filled in, and you send it there. It is public. Only the kind of file, the version of Kothar and your system are in it, not the file or its name.</div>
+  <div class="row"><button id="support-send">Create a GitHub issue</button><button id="support-close" class="plain">Not now</button></div>
+</dialog>
+
 <main id="models" class="page wide" hidden>
   <div class="top"><div><h1>Models</h1><p class="muted">Switch whenever you like, even in the middle of a thread.</p></div><button id="add-file" class="soft">Add a model file</button></div>
   <div id="models-problem" role="alert"></div>
@@ -160,6 +187,7 @@
 <div id="drop-note" class="card" aria-hidden="true">Drop to add it. Kothar keeps only the path.</div>
 <script src="skills.js"></script>
 <script src="context.js"></script>
+<script src="files.js"></script>
 <script src="main.js"></script>
 </body>
 </html>

@@ -5,9 +5,11 @@ mod threads;
 
 use kothar_core::agent::{Agent, AgentConfig, Chat, Event};
 use kothar_core::apple::{self, Apple};
+use kothar_core::archive;
 use kothar_core::catalog;
 use kothar_core::computer::{self, Computer};
 use kothar_core::download;
+use kothar_core::formats;
 use kothar_core::library::{self, Local};
 use kothar_core::llama::{Llama, LlamaConfig};
 use kothar_core::project;
@@ -29,6 +31,8 @@ struct App {
     // Listed first so that it is dropped first: the agent uses the server.
     chat: Mutex<Option<Arc<dyn Chat>>>,
     server: Mutex<Option<Server>>,
+    /// The zips of the open chat.
+    unpacked: Mutex<Option<archive::Unpacked>>,
     /// The model in use, by id.
     model: Mutex<Option<String>>,
     /// Found on this computer at the last look.
@@ -226,6 +230,9 @@ struct Opened {
     parent: Option<String>,
     /// What could not be added, in words for the user.
     said: Vec<String>,
+    /// Kinds of file that Kothar cannot open.
+    unknown: Vec<formats::Unknown>,
+    made: Vec<threads::Made>,
 }
 
 /// What the open thread can reach.
@@ -271,6 +278,7 @@ fn open_thread(app: tauri::AppHandle, state: State<App>, start: Start) -> Reply<
     let p = places(&app).map_err(text)?;
     let model = state.model.lock().unwrap().clone().ok_or("Choose a model first.")?;
     close_chat(&state);
+    let unknown = unknown(&start.sources);
     let (opened, thread, undo, said) = {
         let mut talk = state.talk.lock().unwrap();
         let mut said = Vec::new();
@@ -299,6 +307,8 @@ fn open_thread(app: tauri::AppHandle, state: State<App>, start: Start) -> Reply<
     let missing = thread.folder.as_ref().is_some_and(|f| !f.is_dir());
     let folder = thread.folder.clone().filter(|_| !missing);
     let sources: Vec<Source> = reach.sources.iter().filter(|s| !s.gone).map(|s| s.source.clone()).collect();
+    let (sources, unpacked) = archive::open(sources, &p.data.join("unpacked")).map_err(text)?;
+    *state.unpacked.lock().unwrap() = Some(unpacked);
     let window = app.clone();
     let on_event = move |e: Event| {
         let state = window.state::<App>();
@@ -312,11 +322,16 @@ fn open_thread(app: tauri::AppHandle, state: State<App>, start: Start) -> Reply<
             talk.asks.insert(*id, what);
         }
         let (names, folder_of) = (talk.names.clone(), talk.thread.folder.clone());
+        if let Event::Made { files, moved } = &e {
+            talk.thread.note_made(files, moved);
+        }
         if let Some(turn) = talk.thread.turns.last_mut() {
             match &e {
                 Event::Text { text } => turn.add_text(text),
                 Event::Replace { text } => turn.replace_text(text.clone()),
                 Event::Note { text } => turn.parts.push(Part::Note { text: text.clone() }),
+                Event::Made { files, .. } if files.is_empty() => {}
+                Event::Made { files, .. } => turn.parts.push(Part::Made { files: files.clone() }),
                 // The other tools are in the thread as something to decide on.
                 Event::Tool { name, args } if ["list_files", "read_file", "search_files", "skill"].iter().any(|t| name.ends_with(t)) => {
                     turn.parts.push(Part::Tool { name: name.clone(), args: args.clone() });
@@ -370,8 +385,23 @@ fn open_thread(app: tauri::AppHandle, state: State<App>, start: Start) -> Reply<
         })
         .map_err(text)?;
     }
+    if questions.is_empty() {
+        questions = project::questions_about(&thread.sources);
+    }
     let undo = undo.lock().unwrap().len();
-    Ok(Opened { id: thread.id, tools, questions, undo, missing, context: reach, mode: thread.mode, parent: thread.parent, said })
+    let made = threads::Made::of(&thread);
+    Ok(Opened { unknown, made, id: thread.id, tools, questions, undo, missing, context: reach, mode: thread.mode, parent: thread.parent, said })
+}
+
+/// The kinds of file among these that Kothar cannot open, each once.
+fn unknown(paths: &[PathBuf]) -> Vec<formats::Unknown> {
+    let mut out: Vec<formats::Unknown> = Vec::new();
+    for u in paths.iter().filter_map(|p| formats::unknown(p)) {
+        if !out.contains(&u) {
+            out.push(u);
+        }
+    }
+    out
 }
 
 /// Adds and takes away what a thread can reach. Returns what could not be
@@ -414,6 +444,7 @@ struct Changed {
     #[serde(flatten)]
     context: Context,
     said: Vec<String>,
+    unknown: Vec<formats::Unknown>,
     /// The model was stopped. Call `open_thread` with `keep` next.
     stopped: bool,
 }
@@ -435,7 +466,7 @@ fn change_context(app: tauri::AppHandle, state: State<App>, add: Vec<PathBuf>, r
     if stopped {
         close_chat(&state);
     }
-    Ok(Changed { context, said, stopped })
+    Ok(Changed { unknown: unknown(&add), context, said, stopped })
 }
 
 /// Counts at once, also for an answer that is on its way.
@@ -470,6 +501,7 @@ fn close_chat(state: &App) {
         let _ = chat.cancel();
         chat.close();
     }
+    state.unpacked.lock().unwrap().take();
 }
 
 fn chat(state: &State<App>) -> Reply<Arc<dyn Chat>> {
@@ -506,9 +538,10 @@ fn recap(before: &str, turns: &[Turn], limit: usize) -> String {
 }
 
 /// Returns how many files can be put back. Without `text` the model says what
-/// the folder is about. `skills` are the ones that are on, by id.
+/// the folder is about, or with `look`, what the user just added. `skills` are
+/// the ones that are on, by id.
 #[tauri::command(async)]
-fn send(app: tauri::AppHandle, state: State<App>, text: Option<String>, skills: Vec<String>) -> Reply<usize> {
+fn send(app: tauri::AppHandle, state: State<App>, text: Option<String>, skills: Vec<String>, look: bool) -> Reply<usize> {
     let p = places(&app).map_err(self::text)?;
     let chat = chat(&state)?;
     let on = skills::chosen(&p.skills, &skills);
@@ -532,7 +565,7 @@ fn send(app: tauri::AppHandle, state: State<App>, text: Option<String>, skills: 
         talk.thread.save(&p.threads).map_err(self::text)?;
         (earlier, talk.opened, talk.undo.clone())
     };
-    let result = chat.prompt(&earlier, &on, text.as_deref().unwrap_or(project::INTRODUCE)).map_err(self::text);
+    let result = chat.prompt(&earlier, &on, text.as_deref().unwrap_or(if look { project::LOOK } else { project::INTRODUCE })).map_err(self::text);
     {
         let mut talk = state.talk.lock().unwrap();
         // Not if another thread was opened meanwhile. Then it was saved there.
@@ -565,10 +598,78 @@ fn stop(state: State<App>) -> Reply<()> {
 /// Puts the files of the last turn back. If they were changed since, it only
 /// says so, unless `anyway`.
 #[tauri::command(async)]
-fn undo(state: State<App>, anyway: bool) -> Reply<Restored> {
+fn undo(app: tauri::AppHandle, state: State<App>, anyway: bool) -> Reply<Restored> {
     let undo = state.talk.lock().unwrap().undo.clone();
-    let done = undo.lock().unwrap().restore(anyway).map_err(text);
-    done
+    let done = undo.lock().unwrap().restore(anyway).map_err(text)?;
+    if let Restored::Done { .. } = done {
+        let mut talk = state.talk.lock().unwrap();
+        talk.thread.made.retain(|f| f.exists());
+        talk.thread.save(&places(&app).map_err(text)?.threads).map_err(text)?;
+    }
+    Ok(done)
+}
+
+/// Files that chats made: of one chat, or of all.
+#[tauri::command(async)]
+fn made(app: tauri::AppHandle, state: State<App>, id: Option<String>) -> Reply<Vec<threads::Made>> {
+    let Some(id) = id else { return Ok(threads::made(&places(&app).map_err(text)?.threads)) };
+    let talk = state.talk.lock().unwrap();
+    Ok(if talk.thread.id == id { threads::Made::of(&talk.thread) } else { Vec::new() })
+}
+
+/// Opens a file that a chat made, or shows it in its folder. No other files:
+/// the path comes from the page.
+#[tauri::command(async)]
+fn open_made(app: tauri::AppHandle, state: State<App>, path: PathBuf, show: bool) -> Reply<()> {
+    let known = state.talk.lock().unwrap().thread.made.contains(&path) || threads::made(&places(&app).map_err(text)?.threads).iter().any(|m| m.path == path);
+    if !known || !path.symlink_metadata().is_ok_and(|m| m.is_file()) {
+        return Err("That file is not there any more.".into());
+    }
+    if !show && !threads::opens(&path) {
+        return Err("Kothar only shows this kind of file in its folder.".into());
+    }
+    let mut cmd = std::process::Command::new(if cfg!(target_os = "macos") { "open" } else if cfg!(windows) { "explorer" } else { "xdg-open" });
+    if !show {
+        cmd.arg(&path);
+    } else if cfg!(target_os = "macos") {
+        cmd.arg("-R").arg(&path);
+    } else if cfg!(windows) {
+        let mut select = std::ffi::OsString::from("/select,");
+        select.push(&path);
+        cmd.arg(select);
+    } else {
+        cmd.arg(path.parent().unwrap_or(&path));
+    }
+    cmd.spawn().map(drop).map_err(text)
+}
+
+/// The kinds of file that Kothar knows of.
+#[tauri::command]
+fn formats() -> &'static [formats::Format] {
+    formats::FORMATS
+}
+
+/// Asks the developer for a kind of file, on GitHub. This opens the page in the
+/// browser with the text filled in, and the user sends it there or not. Only
+/// the ending goes in, never anything else about the file.
+#[tauri::command(async)]
+fn ask_for_format(ending: String) -> Reply<()> {
+    let link = request_link(&ending);
+    let mut cmd = std::process::Command::new(if cfg!(target_os = "macos") { "open" } else if cfg!(windows) { "explorer" } else { "xdg-open" });
+    cmd.arg(link).spawn().map(drop).map_err(text)
+}
+
+fn request_link(ending: &str) -> String {
+    let it = formats::describe(&formats::ending(std::path::Path::new(&format!("a.{ending}"))));
+    let what = if it.ending.is_empty() { "a file without an ending".into() } else { format!(".{} files", it.ending) };
+    let name = if it.name.is_empty() { String::new() } else { format!(" ({})", it.name) };
+    let system = if cfg!(target_os = "macos") { "macOS" } else if cfg!(windows) { "Windows" } else { "Linux" };
+    let body = format!(
+        "Please let Kothar open {what}{name}.\n\nIt would need: {}.\nKothar {} on {system}.\n\nWhat I want to do with such a file:\n",
+        it.needs, env!("CARGO_PKG_VERSION")
+    );
+    let code = |t: &str| t.bytes().map(|b| if b.is_ascii_alphanumeric() { (b as char).to_string() } else { format!("%{b:02X}") }).collect::<String>();
+    format!("https://github.com/umair13adil/kothar-local-ai-agent/issues/new?title={}&body={}", code(&format!("Open {what}{name}")), code(&body))
 }
 
 /// Saved threads with these words in them, or all.
@@ -720,7 +821,7 @@ fn main() {
         .plugin(tauri_plugin_dialog::init())
         .manage(App::default())
         .invoke_handler(tauri::generate_handler![
-            setup, use_model, open_thread, change_context, set_mode, family, list_threads, read_thread, rename_thread, delete_thread, export_thread, send, answer, stop, undo, get_model, stop_download, add_model, apple_settings,
+            setup, use_model, open_thread, change_context, set_mode, family, list_threads, read_thread, rename_thread, delete_thread, export_thread, send, answer, stop, undo, made, open_made, formats, ask_for_format, get_model, stop_download, add_model, apple_settings,
             list_skills, look_at_skill, add_skill, remove_skill, read_skill_file, save_skill
         ])
         .build(tauri::generate_context!())
@@ -740,7 +841,14 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
-    use super::{change, recap, said, Thread, Turn};
+    use super::{change, recap, request_link, said, Thread, Turn};
+
+    #[test]
+    fn a_request_has_only_the_kind_of_file() {
+        let link = request_link("heic");
+        assert!(link.contains("Open%20%2Eheic%20files%20%28Photos%20and%20pictures%29") && !link.contains(' '), "{link}");
+        assert!(request_link("a/../secret name&x=1").contains("a%20file%20without%20an%20ending"));
+    }
 
     #[test]
     fn recap_keeps_the_newest_turns() {

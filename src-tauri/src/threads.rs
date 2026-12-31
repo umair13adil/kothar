@@ -22,6 +22,8 @@ pub struct Thread {
     /// Files and folders the user added for reading. Only where they are.
     pub sources: Vec<PathBuf>,
     pub mode: Mode,
+    /// Files that were made in it, the oldest first.
+    pub made: Vec<PathBuf>,
     /// For a side chat: the main one it belongs to.
     pub parent: Option<String>,
     /// For a side chat: the one it was started from, and how many of its turns there were.
@@ -47,6 +49,8 @@ pub struct Turn {
 pub enum Part {
     Text { text: String },
     Note { text: String },
+    /// Files that are new after a message.
+    Made { files: Vec<PathBuf> },
     /// Files the model looked at.
     Tool { name: String, args: serde_json::Value },
     /// A change or command the user decided on, or the Auto mode.
@@ -148,6 +152,19 @@ impl Thread {
         Ok(std::fs::rename(new, dir.join("thread.json"))?)
     }
 
+    /// Keeps where the new files are, and follows the ones that were renamed.
+    pub fn note_made(&mut self, files: &[PathBuf], moved: &[(PathBuf, PathBuf)]) {
+        for (from, to) in moved {
+            for m in self.made.iter_mut().filter(|m| *m == from) {
+                *m = to.clone();
+            }
+        }
+        for f in files {
+            self.made.retain(|m| m != f);
+            self.made.push(f.clone());
+        }
+    }
+
     pub fn as_markdown(&self) -> String {
         let mut out = format!("# {}\n", self.title);
         if let Some(f) = &self.folder {
@@ -162,6 +179,7 @@ impl Thread {
                 out += &match p {
                     Part::Text { text } => format!("\n{}\n", text.trim()),
                     Part::Note { text } => format!("\n_{text}_\n"),
+                    Part::Made { files } => format!("\n_Made: {}_\n", files.iter().map(|f| f.display().to_string()).collect::<Vec<_>>().join(", ")),
                     Part::Tool { .. } => String::new(),
                     Part::Decided { what, auto: true, .. } => format!("\n_Changed in Auto mode: {what}_\n"),
                     Part::Decided { what, allowed, .. } => format!("\n_{}: {what}_\n", if *allowed { "You allowed" } else { "You did not allow" }),
@@ -195,6 +213,48 @@ pub fn delete(all: &Path, id: &str) -> Result<()> {
         std::fs::remove_dir_all(dir)?;
     }
     Ok(())
+}
+
+/// A file that a chat made.
+#[derive(serde::Serialize)]
+pub struct Made {
+    pub path: PathBuf,
+    /// The chat.
+    id: String,
+    title: String,
+    /// Seconds since 1970, when the file last changed.
+    changed: u64,
+    /// `None` if it is not there any more.
+    size: Option<u64>,
+    /// Whether "Open" makes sense for it.
+    opens: bool,
+}
+
+impl Made {
+    pub fn of(t: &Thread) -> Vec<Made> {
+        let one = |path: &PathBuf| {
+            let m = path.symlink_metadata().ok().filter(|m| m.is_file());
+            let changed = m.as_ref().and_then(|m| m.modified().ok()?.duration_since(UNIX_EPOCH).ok()).map_or(0, |d| d.as_secs());
+            Made { path: path.clone(), id: t.id.clone(), title: t.title.clone(), changed, size: m.map(|m| m.len()), opens: opens(path) }
+        };
+        t.made.iter().rev().map(one).collect()
+    }
+}
+
+/// Programs and scripts would run when they are opened, so those are only
+/// shown in their folder.
+pub fn opens(path: &Path) -> bool {
+    let e = path.extension().unwrap_or_default().to_string_lossy().to_lowercase();
+    ["pdf", "docx", "xlsx", "csv", "tsv", "txt", "md", "html", "svg", "json", "png", "jpg", "jpeg", "gif", "webp"].contains(&e.as_str())
+}
+
+/// All files that chats made, the newest first.
+pub fn made(all: &Path) -> Vec<Made> {
+    let mut out: Vec<Made> = every(all).flat_map(|t| Made::of(&t)).collect();
+    out.sort_by(|a, b| b.changed.cmp(&a.changed).then_with(|| a.path.cmp(&b.path)));
+    let mut seen = std::collections::HashSet::new();
+    out.retain(|m| seen.insert(m.path.clone()));
+    out
 }
 
 fn every(all: &Path) -> impl Iterator<Item = Thread> + '_ {

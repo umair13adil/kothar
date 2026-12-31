@@ -12,7 +12,7 @@ use crate::steps::{Step, Steps};
 use crate::undo::Undo;
 use anyhow::{bail, Context, Result};
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
@@ -70,6 +70,8 @@ pub enum Event {
     Tool { name: String, args: Value },
     /// A change that the Auto mode made without a question.
     Auto { proposal: Proposal },
+    /// Files that are new after this message, and files that got another name.
+    Made { files: Vec<PathBuf>, moved: Vec<(PathBuf, PathBuf)> },
     /// What the model has of the user's sources in its memory.
     Context { held: Vec<Held> },
     /// Needs an answer through [`Agent::answer`].
@@ -94,6 +96,8 @@ struct Waiting {
 #[derive(Default)]
 struct Turn {
     said: String,
+    /// What it said since the last tool.
+    tail: String,
     /// A change or command was put to the user, or the user stopped it.
     acted: bool,
     /// Something this chat may not do was tried, and the user knows.
@@ -111,8 +115,29 @@ struct Turn {
 /// After so many changes in one turn, the Auto mode asks again. A small model
 /// can lose its way.
 const MAX_AUTO: usize = 25;
+/// A build can make hundreds of files, and nobody wants to see those.
+const MAX_FROM_COMMANDS: usize = 20;
+
+/// The model says that it will do something with a file, and not only maybe.
+fn promises(text: &str) -> bool {
+    let lower = text.to_lowercase().replace('’', "'");
+    let starts = ["i will ", "i'll ", "let me ", "i am going to ", "i'm going to ", "i am now ", "i'm now ", "next, i "];
+    let does = ["creat", "writ", "mak", "generat", "sav", "add", "updat", "chang", "edit", "renam", "produc", "export", "convert", "fix", "replac", "provide", "put"];
+    // Not at each ".", which is in names of files too.
+    lower.split(['\n', '!', '?']).flat_map(|l| l.split(". ")).any(|s| {
+        let after = starts.iter().filter_map(|w| s.split_once(w)).map(|x| x.1).min_by_key(|a| usize::MAX - a.len());
+        let maybe = [" if ", "once you", "when you", "after you", "would you", "let me know"].iter().any(|w| s.contains(w)) || s.starts_with("if ");
+        !maybe && after.is_some_and(|a| a.split_whitespace().take(4).any(|w| does.iter().any(|d| w.starts_with(d))))
+    })
+}
 
 impl Turn {
+    /// It ended with a promise, or with a change that did not work, and the
+    /// user would wait for nothing.
+    fn let_down(&self) -> bool {
+        !self.stopped && (promises(&self.tail) || (!self.acted && !self.failed.is_empty()))
+    }
+
     /// The model says it changed something, or tried to, and nothing came of it.
     fn claims_a_change(&self) -> bool {
         let said = self.said.to_lowercase();
@@ -139,6 +164,8 @@ struct Shared {
     /// Tool call id to tool name. The question itself has only a title.
     names: Mutex<HashMap<String, String>>,
     undo: Arc<Mutex<Undo>>,
+    /// The files that were there before the first command of this message.
+    before: Mutex<Option<HashSet<String>>>,
     /// What the skills that are on may do.
     access: Mutex<Access>,
     on_event: Arc<dyn Fn(Event) + Send + Sync>,
@@ -165,6 +192,7 @@ When the user asks for a change
 - Do the work with your tools. Do not only describe it: new text in your answer changes no file.
 - Read a file before you change it. To change part of a file use edit_file. Use write_file only for a new file or a full rewrite.
 - Change only what the user asked for. The app shows the user each change and asks them, so do not ask for permission in text.
+- You can make .pdf, .docx, .xlsx and any text file, also .svg drawings. You cannot make photos, sound or video. If the user wants one, say so.
 - When you are done, say in one or two sentences what is different now.
 
 When the user asks a question
@@ -319,6 +347,7 @@ impl Agent {
             asks: Default::default(),
             names: Default::default(),
             undo: cfg.undo.clone(),
+            before: Default::default(),
             turn: Default::default(),
             access: Mutex::new(Access::ALL),
             on_event,
@@ -395,7 +424,7 @@ impl Agent {
                 (self.shared.on_event)(Event::Context { held: sources.held() });
             }
             brief.splice(0..0, news);
-            if asked == crate::project::INTRODUCE { String::new() } else { sources.related(about) }
+            if crate::project::by_app(asked) { String::new() } else { sources.related(about) }
         };
         let mut given: Vec<_> = (!earlier.is_empty()).then(|| ("Earlier in this thread".into(), earlier.into())).into_iter().collect();
         given.extend(brief.iter().cloned());
@@ -404,7 +433,7 @@ impl Agent {
             brief.push((String::new(), format!("These parts of what the user added may matter:\n{from_sources}")));
         }
         if !self.tools {
-            steps.message(asked, None, &given);
+            steps.message(if crate::project::by_app(asked) { "Kothar looks at what you added" } else { asked }, None, &given);
             self.turn(&with_skills(earlier, &brief, asked))?;
             steps.model_ended();
             return Ok(());
@@ -412,7 +441,11 @@ impl Agent {
         let wants = job.map_or_else(|| crate::project::asks_for_a_change(asked), |j| !j.0.tool.is_empty());
         let change = access.files() && wants;
         let tool = job.map_or("", |j| if change { &j.0.tool } else { "" });
-        let tool = if tool.is_empty() && change && asked.to_lowercase().contains("rename") { "move_file" } else { tool };
+        let tool = match tool {
+            "" if change && asked.to_lowercase().contains("rename") => "move_file",
+            "" if change && crate::project::asks_for_a_file(asked) => "write_file",
+            t => t,
+        };
 
         let root = &reach.root;
         let mut places = if reach.works { crate::project::related(root, about, change) } else { String::new() };
@@ -432,6 +465,8 @@ impl Agent {
         given.extend(crate::project::parts(&places));
         if asked == crate::project::INTRODUCE {
             steps.message("Kothar gets to know the folder", None, &given);
+        } else if asked == crate::project::LOOK {
+            steps.message("Kothar looks at what you added", None, &given);
         } else {
             let what = if mode == Mode::Plan { "You want a plan" } else if change { "You want a change" } else { "You ask a question" };
             steps.message(asked, Some((what, crate::project::understood(about), change)), &given);
@@ -453,7 +488,8 @@ impl Agent {
             text += "\n\n(Added by the app: ";
             text += match tool {
                 "move_file" => "to rename a file, call move_file with \"from\" and \"to\", once for each file. A name in your answer renames nothing, and edit_file changes only the text inside.",
-                "write_file" => "call write_file once with the whole new file. Text in your answer makes no file.",
+                "write_file" => "read what you need, then call write_file once with the whole new file. Text in your answer makes no file. The name \
+                     must be new. Its ending decides the kind: write Markdown for .pdf and .docx, and rows with commas for .xlsx and .csv.",
                 "run_command" => "start with run_command. To change a file, first call read_file, then edit_file.",
                 _ => "if this asks for a change to files, first call read_file, then make the change with edit_file, write_file or move_file.",
             };
@@ -473,7 +509,7 @@ impl Agent {
                  If they do not answer the question, use search_files or read_file before you answer.)\n{places}"
             );
         }
-        if asked != crate::project::INTRODUCE {
+        if !crate::project::by_app(asked) {
             text += match (mode, wants) {
                 (Mode::Plan, _) => "\n\n(Added by the app: this chat is in Plan mode, so change nothing now. Read what you need. Then answer with a plan: \
                      numbered steps, and in each one the file and what will be different in it. End with what is not clear yet. \
@@ -486,8 +522,14 @@ impl Agent {
             };
         }
         self.turn(&text)?;
-        if !change {
+        let let_down = || self.shared.turn.lock().unwrap().let_down();
+        let may = access.files() && !crate::project::by_app(asked);
+        if !change && !(may && let_down()) {
             steps.model_ended();
+            if wants && !reach.works && mode.access() != Access::default() && crate::project::asks_for_a_file(asked) {
+                let note = "No file was made, because this chat has no project folder to put it in. Choose one under Context and ask again.";
+                (self.shared.on_event)(Event::Note { text: note.into() });
+            }
             let stopped = self.shared.turn.lock().unwrap().acted;
             if let (Some(note), false) = (unread, stopped) {
                 (self.shared.on_event)(Event::Note { text: note });
@@ -506,34 +548,46 @@ impl Agent {
         // Small models at times say that they changed a file and did not.
         let nothing = |tool: &str| {
             let turn = self.shared.turn.lock().unwrap();
-            turn.claims_a_change() || (!turn.acted && ["move_file", "write_file"].contains(&tool))
+            turn.let_down() || change && turn.claims_a_change() || (!turn.acted && ["move_file", "write_file"].contains(&tool))
         };
-        if untested || !nothing(tool) {
-            let files = self.shared.undo.lock().unwrap().len();
-            let title = match files {
-                0 => "Checked: no file was changed".into(),
-                1 => "Checked: 1 file was changed".into(),
-                n => format!("Checked: {n} files were changed"),
-            };
-            steps.checked(&title, true, "Counts the changes that were made with undo. What a command did is not counted.");
-            return Ok(());
-        }
-        steps.checked("No file changed, so Kothar asks again", false, "The model did not put a change to you.");
-        let note = "No file has changed yet, so Kothar asks the model to do it.";
-        (self.shared.on_event)(Event::Note { text: note.into() });
-        self.turn(match tool {
-            "move_file" => "(From the app: no file has a new name yet. Call move_file now, with \"from\" and \"to\", once for each file.)",
-            "write_file" => "(From the app: there is no new file yet. Call write_file now, with the path and the whole text of the file.)",
-            _ => {
-                "(From the app: no file was changed, because your last answer did not call a tool that worked. For a new file, call \
-                 write_file now. To change a file, call edit_file now: put the exact text that is in the file in \"find\", and the new \
-                 text in \"replace\".)"
+        for again in 0..2 {
+            if !nothing(tool) {
+                break;
             }
-        })?;
-        let none = nothing(tool);
-        steps.checked(if none { "Still no file has changed" } else { "Checked again" }, true, "");
-        if none {
-            let note = "Still no file has changed. Try saying which file to change, or use a larger model.";
+            let some = !self.shared.undo.lock().unwrap().is_empty();
+            steps.checked(
+                if some { "The model said it would go on, so Kothar asks it to" } else { "No file changed, so Kothar asks again" },
+                false,
+                "The model ended its answer without doing what it said.",
+            );
+            if again == 0 {
+                let note = if some { "The model stopped before it did all it said, so Kothar asks it to go on." } else { "No file has changed yet, so Kothar asks the model to do it." };
+                (self.shared.on_event)(Event::Note { text: note.into() });
+            }
+            self.turn(match tool {
+                _ if some => "(From the app: you said that you would do more, but you called no tool. Do it now with write_file or edit_file. If all is done, say only that it is done.)",
+                "move_file" => "(From the app: no file has a new name yet. Call move_file now, with \"from\" and \"to\", once for each file.)",
+                "write_file" => "(From the app: there is no new file yet. Call write_file now, with the path and the whole text of the file.)",
+                _ => {
+                    "(From the app: no file was changed, because your last answer did not call a tool that worked. For a new file, call \
+                     write_file now. To change a file, call edit_file now: put the exact text that is in the file in \"find\", and the new \
+                     text in \"replace\".)"
+                }
+            })?;
+        }
+        let files = self.shared.undo.lock().unwrap().len();
+        let title = match files {
+            0 => "Checked: no file was changed".into(),
+            1 => "Checked: 1 file was changed".into(),
+            n => format!("Checked: {n} files were changed"),
+        };
+        steps.checked(&title, true, "Counts the changes that were made with undo. What a command did is not counted.");
+        if nothing(tool) {
+            let note = if files == 0 {
+                "No file was made or changed. Try to say which file you want and what goes in it, or use a larger model."
+            } else {
+                "The model stopped before it did all it said. Ask it to go on, or look at what is there under Made here."
+            };
             (self.shared.on_event)(Event::Note { text: note.into() });
         }
         Ok(())
@@ -555,9 +609,24 @@ impl Agent {
 impl Chat for Agent {
     fn prompt(&self, earlier: &str, skills: &[Skill], asked: &str) -> Result<()> {
         self.shared.undo.lock().unwrap().clear();
+        self.shared.before.lock().unwrap().take();
         let result = self.work(earlier, skills, asked);
         self.shared.steps.end();
-        self.shared.undo.lock().unwrap().turn_ended()?;
+        let (mut files, moved) = {
+            let mut undo = self.shared.undo.lock().unwrap();
+            undo.turn_ended()?;
+            undo.made()
+        };
+        if let Some(before) = self.shared.before.lock().unwrap().take() {
+            // A command can make files too. Kothar finds them by looking.
+            let root = &self.shared.reach.root;
+            let new = crate::tools::files(root).into_iter().filter(|f| !before.contains(f)).map(|f| root.join(f));
+            let new: Vec<_> = new.filter(|f| !files.contains(f) && !moved.iter().any(|m| m.1 == *f)).take(MAX_FROM_COMMANDS).collect();
+            files.extend(new);
+        }
+        if !files.is_empty() || !moved.is_empty() {
+            (self.shared.on_event)(Event::Made { files, moved });
+        }
         result
     }
 
@@ -637,6 +706,9 @@ impl Shared {
             Proposal::Files { changes, .. } => changes,
             Proposal::Command { .. } => &[],
         };
+        if matches!(proposal, Proposal::Command { .. }) {
+            self.before.lock().unwrap().get_or_insert_with(|| crate::tools::files(&self.reach.root).into_iter().collect());
+        }
         let mut undo = self.undo.lock().unwrap();
         for c in changes {
             undo.save(c.path.clone())?;
@@ -675,7 +747,11 @@ impl Shared {
         match u["sessionUpdate"].as_str() {
             Some("agent_message_chunk") => {
                 if let Some(t) = u["content"]["text"].as_str() {
-                    self.turn.lock().unwrap().said += t;
+                    {
+                        let mut turn = self.turn.lock().unwrap();
+                        turn.said += t;
+                        turn.tail += t;
+                    }
                     if !t.trim().is_empty() {
                         self.steps.writes();
                     }
@@ -683,6 +759,7 @@ impl Shared {
                 }
             }
             Some("tool_call") => {
+                self.turn.lock().unwrap().tail.clear();
                 let name = u["_meta"]["goose"]["toolCall"]["toolName"].as_str();
                 if let (Some(id), Some(name)) = (u["toolCallId"].as_str(), name) {
                     self.names.lock().unwrap().insert(id.into(), name.into());
@@ -848,3 +925,23 @@ fn describe(e: &Value) -> String {
     }
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn notices_a_promise_that_nothing_followed() {
+        for yes in [
+            "I will create a new CSV file next to the PDF file to provide the requested information.",
+            "The PDF cannot be changed. I'll now write setup.md with the steps.",
+            "Let me fix that in a.py.",
+        ] {
+            assert!(promises(yes), "{yes}");
+        }
+        for no in ["I have created steps.pdf.", "If you want, I will create a file.", "Let me know if I should change it.", "I will not go into detail.", "It will create a file on start."] {
+            assert!(!promises(no), "{no}");
+        }
+        let turn = |tail: &str, acted, stopped| Turn { tail: tail.into(), acted, stopped, ..Default::default() };
+        assert!(turn("I will write it.", true, false).let_down() && !turn("I will write it.", true, true).let_down() && !turn("Done.", true, false).let_down());
+    }
+}

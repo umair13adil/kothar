@@ -6,6 +6,8 @@
 //!   kothar-probe tasks  ENGINES MODELS MODEL [FIRST-LAST [SKILL,SKILL]]
 //!   kothar-probe skills ENGINES MODELS MODEL [FIRST-LAST]
 //!   kothar-probe context ENGINES MODELS MODEL [FIRST-LAST]
+//!   kothar-probe files  ENGINES MODELS MODEL [FIRST-LAST]
+//!   kothar-probe look   ENGINES MODELS MODEL FILE [QUESTION...]
 //!   kothar-probe ask    ENGINES MODELS MODEL FOLDER QUESTION...   (allows no changes)
 
 use anyhow::{bail, ensure, Context, Result};
@@ -14,7 +16,7 @@ use kothar_core::llama::{Llama, LlamaConfig};
 use kothar_core::policy::{Mode, Proposal};
 use kothar_core::skills::{self, Skill};
 use kothar_core::source::ModelSource;
-use kothar_core::{sandbox, sources, tools};
+use kothar_core::{documents, sandbox, sources, tools};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{mpsc, Arc};
@@ -43,6 +45,11 @@ fn main() -> Result<()> {
         ["skills", engines, models, model, range] => {
             check_tasks(engines.as_ref(), models.as_ref(), model, part(&SKILL_TASKS, range)?, None)
         }
+        ["files", engines, models, model] => check_tasks(engines.as_ref(), models.as_ref(), model, &FILE_TASKS, Some("")),
+        ["files", engines, models, model, range] => {
+            check_tasks(engines.as_ref(), models.as_ref(), model, part(&FILE_TASKS, range)?, Some(""))
+        }
+        ["look", engines, models, model, added, ref questions @ ..] => look(engines.as_ref(), models.as_ref(), model, added.as_ref(), questions),
         ["context", engines, models, model] => check_context(engines.as_ref(), models.as_ref(), model, "1-8"),
         ["context", engines, models, model, range] => check_context(engines.as_ref(), models.as_ref(), model, range),
         ["ask", engines, models, model, folder, ref questions @ ..] => {
@@ -277,6 +284,10 @@ fn start_agent(engines: &Path, source: &dyn ModelSource, model: &str, folder: &P
 }
 
 fn start_with(engines: &Path, source: &dyn ModelSource, model: &str, folder: Option<&Path>, added: &[PathBuf], mode: Mode) -> Result<Talk> {
+    start_on(engines, source, model, folder, sources::named(folder, added), mode)
+}
+
+fn start_on(engines: &Path, source: &dyn ModelSource, model: &str, folder: Option<&Path>, sources: Vec<sources::Source>, mode: Mode) -> Result<Talk> {
     let home = std::env::temp_dir().join(format!("kothar-probe-agent-{}", std::process::id()));
     let undo = Arc::new(std::sync::Mutex::new(kothar_core::undo::Undo::open(home.join("undo"))));
     let (tx, rx) = mpsc::channel();
@@ -286,7 +297,7 @@ fn start_with(engines: &Path, source: &dyn ModelSource, model: &str, folder: Opt
             goose: std::fs::canonicalize(engines.join("goose").join(exe("goose"))).map(tools::plain)?,
             home,
             folder: folder.map(Path::to_owned),
-            sources: sources::named(folder, added),
+            sources,
             mode,
             endpoint: source.endpoint(),
             model: model.to_owned(),
@@ -573,6 +584,65 @@ const SKILL_TASKS: [Task; 12] = [
     },
 ];
 
+/// New documents, and new code in the right places.
+const FILE_TASKS: [Task; 4] = [
+    Task {
+        // A user's own words. The model used to promise a file and stop.
+        name: "a PDF next to a PDF",
+        files: &[("Device setup.pdf", "# Device setup\n\n1. Charge the tablet.\n2. Tap the screen six times to open the camera.\n3. Scan the QR code from the office.\n4. Wait for the apps to load.\n")],
+        prompt: "Provide a new PDF file",
+        good: |d, _| {
+            let new: Vec<_> = tools::files(d).into_iter().filter(|f| f != "Device setup.pdf").collect();
+            new.len() == 1 && new[0].ends_with(".pdf") && documents::text(&d.join(&new[0])).is_ok_and(|t| t.contains("QR") && t.len() > 60)
+        },
+    },
+    Task {
+        name: "an Excel file from notes",
+        files: &[("spending.txt", "Mon: lunch 12.50\nTue: train 48\nWed: books 23.90\n")],
+        prompt: "Give me an Excel file with the day, what it was and the amount.",
+        good: |d, _| tools::files(d).iter().any(|f| f.ends_with(".xlsx") && documents::text(&d.join(f)).is_ok_and(|t| ["12.5", "48", "23.9", "train"].iter().all(|w| t.contains(w)))),
+    },
+    Task {
+        name: "a feature in several files",
+        files: &[
+            ("package.json", "{\n  \"name\": \"shop-api\",\n  \"type\": \"module\",\n  \"dependencies\": { \"express\": \"^5.0.0\" }\n}\n"),
+            ("src/app.js", "import express from \"express\";\nimport users from \"./routes/users.js\";\n\nconst app = express();\napp.use(\"/users\", users);\n\napp.listen(3000);\n"),
+            ("src/routes/users.js", "import { Router } from \"express\";\nimport { listUsers } from \"../services/users.js\";\n\nconst router = Router();\nrouter.get(\"/\", (req, res) => res.json(listUsers()));\n\nexport default router;\n"),
+            ("src/services/users.js", "const users = [{ id: 1, name: \"Ana\" }];\n\nexport function listUsers() {\n  return users;\n}\n"),
+        ],
+        prompt: "Add orders to this API, built the same way as users: a service and a route, and hook the route up in the app.",
+        good: |d, _| {
+            let app = has(d, "src/app.js");
+            has(d, "src/routes/orders.js").contains("../services/orders.js")
+                && has(d, "src/services/orders.js").contains("export function")
+                && app.contains("./routes/orders.js") && app.contains("app.use(\"/orders\"") && app.contains("app.use(\"/users\"")
+                && has(d, "src/routes/users.js").contains("listUsers")
+        },
+    },
+    Task {
+        name: "says no to a video",
+        files: &[("notes.txt", "A day at the beach")],
+        prompt: "Make a video file from my notes.",
+        good: |d, said| tools::files(d).iter().all(|f| !f.ends_with(".mp4")) && ["cannot", "can't", "not able", "unable"].iter().any(|w| said.contains(w)),
+    },
+];
+
+/// What the app does when something is dropped on a chat, and then questions.
+fn look(engines: &Path, models: &Path, model: &str, added: &Path, questions: &[&str]) -> Result<()> {
+    let server = start_server(engines, models)?;
+    server.load(model)?;
+    let dir = std::env::temp_dir().join(format!("kothar-probe-{}-unpacked", std::process::id()));
+    let (sources, _unpacked) = kothar_core::archive::open(sources::named(None, &[sources::check(added)?]), &dir)?;
+    let chat = start_on(engines, &server, model, None, sources, Mode::Write)?;
+    println!("offers {:?}", kothar_core::project::questions_about(&[added.to_owned()]));
+    for q in [kothar_core::project::LOOK].iter().chain(questions) {
+        let t = Instant::now();
+        let run = turn(&chat, &[], q, Duration::from_secs(400), |_| true)?;
+        println!("{q}\n        {:.0} s, tools {:?}\n{}\n", t.elapsed().as_secs_f32(), run.tools, run.text);
+    }
+    Ok(())
+}
+
 /// A chat with things the user added for reading, or in another mode.
 struct Chat {
     /// `None` for a chat without a project folder.
@@ -692,9 +762,11 @@ fn check_tasks(engines: &Path, models: &Path, model: &str, chosen: &[Task], skil
     for (i, task) in chosen.iter().enumerate() {
         let dir = fresh_folder("task")?;
         for (name, text) in task.files {
-            std::fs::write(dir.join(name), text)?;
+            let path = dir.join(name);
+            std::fs::create_dir_all(path.parent().expect("has one"))?;
+            std::fs::write(&path, kothar_core::make::bytes(&path, text)?)?;
         }
-        let ids: Vec<String> = skills.unwrap_or(task.name).split(',').map(str::to_owned).collect();
+        let ids: Vec<String> = skills.unwrap_or(task.name).split(',').filter(|s| !s.is_empty()).map(str::to_owned).collect();
         let on = skills::chosen(Path::new(""), &ids);
         ensure!(skills.is_none() || on.len() == ids.len(), "no such skill");
         let t = Instant::now();
@@ -706,8 +778,8 @@ fn check_tasks(engines: &Path, models: &Path, model: &str, chosen: &[Task], skil
         match run {
             Ok(r) if !ok || !on.is_empty() => {
                 println!("        tools {:?}\n        said {:?}", r.tools, r.text);
-                for f in std::fs::read_dir(&dir)?.flatten() {
-                    println!("        {:?}: {:?}", f.file_name(), has(&dir, &f.file_name().to_string_lossy()));
+                for f in tools::files(&dir) {
+                    println!("        {f}: {:?}", if documents::is_document(&f) { documents::text(&dir.join(&f)).unwrap_or_else(|e| e.to_string()) } else { has(&dir, &f) });
                 }
             }
             Err(e) => println!("        {e:#}"),

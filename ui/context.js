@@ -41,6 +41,7 @@ function holds(s) {
   if (h?.problem) return h.problem;
   if (!h) return "Loads with your next message";
   if (h.whole) return `In memory, about ${h.tokens.toLocaleString()} tokens`;
+  if (/\.zip$/i.test(s.path)) return "List of files in memory. Unpacked only while this chat is open";
   return `${s.folder ? "List of files" : "First part"} in memory. Kothar looks up the rest for each question`;
 }
 
@@ -108,6 +109,7 @@ async function changeContext({ add: more = [], remove = [], workIn = null }) {
   try {
     const now = await invoke("change_context", { add: more, remove, workIn });
     for (const s of now.said) add(el("p", "note", s));
+    askSupport(now.unknown);
     if (!now.stopped) return;
     const before = thread.folder;
     Object.assign(thread, { folder: now.folder, sources: now.sources });
@@ -115,7 +117,7 @@ async function changeContext({ add: more = [], remove = [], workIn = null }) {
       : workIn ? `${leaf(workIn)} is now the project folder.`
       : now.folder !== before ? `${leaf(now.folder)} is now the project folder of this chat.`
       : `Added ${more.map(leaf).join(", ")}. Kothar reads it from where it is, each time.`;
-    await openThread({ keep: true }, { note, introduce: now.folder !== before });
+    await openThread({ keep: true }, { note, introduce: now.folder !== before, added: more.length > 0 });
   } catch (e) {
     problem(e);
   }

@@ -6,10 +6,11 @@
 //! agent that speaks ACP gets the same tools and the same limits.
 
 use crate::approvals::Approvals;
-use crate::documents;
+use crate::{archive, documents, formats, make};
 use crate::sources::Reach;
 use anyhow::{bail, ensure, Context, Result};
 use serde_json::{json, Value};
+use std::borrow::Cow;
 use std::io::{BufRead, Write};
 use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -99,25 +100,48 @@ fn read_text(path: &Path) -> Result<Option<String>> {
     }
 }
 
-/// Text in such a file would only make a broken document.
-fn not_text(name: &str) -> bool {
-    documents::is_document(name) || documents::is_closed(name)
+/// Why the model cannot write a file with this name, for the model.
+fn not_possible(tool: &str, name: &str) -> Option<String> {
+    let made = make::is_made(name);
+    if tool == "write_file" && made {
+        return None;
+    }
+    if made {
+        return Some(format!(
+            "{name} cannot be changed in part. Nothing was written. To make a new file, call write_file now with a new name with the same ending, and the whole text: Markdown for .pdf and .docx, rows with commas for .xlsx"
+        ));
+    }
+    if make::is_media(name) {
+        return Some("Kothar cannot make pictures, sound, video or packed files, and nothing was written. Tell the user so. A simple drawing is possible as an .svg file with write_file".into());
+    }
+    (documents::is_document(name) || documents::is_closed(name)).then(|| {
+        "Kothar cannot write this kind of file, and nothing was written. It can make .pdf, .docx, .xlsx and all text files. Call write_file now with one of these endings".into()
+    })
+}
+
+/// The old text of a file, for the card.
+fn text_before(path: &Path) -> Result<Option<String>> {
+    if !make::is_made(&path.to_string_lossy()) || !path.exists() {
+        return read_text(path);
+    }
+    Ok(Some(documents::text(path).unwrap_or_else(|_| "(Kothar can't show what is in the file now)".into())))
 }
 
 /// Works out what `tool` would change. The approval card and the tool itself
 /// both use this, so what is shown is what is done.
 pub fn plan(root: &Path, tool: &str, args: &Value) -> Result<Vec<Change>> {
+    if let (true, Some(why)) = (tool != "move_file", not_possible(tool, args["path"].as_str().unwrap_or_default())) {
+        bail!("{why}");
+    }
     match tool {
-        "write_file" | "edit_file" if not_text(args["path"].as_str().unwrap_or_default()) => {
-            bail!("Kothar can read but not write this kind of file. Write a .md or .csv file next to it instead")
-        }
         "write_file" => {
             let path = inside(root, text_arg(args, "path")?)?;
-            let before = read_text(&path)?;
+            let before = text_before(&path)?;
             let mut text = text_arg(args, "content")?.to_owned();
             if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("csv")) {
                 text = even_rows(&text);
             }
+            make::bytes(&path, &text)?; // Before the user is asked, not after.
             let after = Some(text);
             Ok(vec![Change { path, before, after }])
         }
@@ -213,11 +237,16 @@ pub fn call(reach: &Reach, approvals: &Approvals, tool: &str, args: &Value) -> R
                 let from = line_number(&args["from_line"]);
                 return Ok(part(&documents::text(&path)?, from));
             }
-            if documents::is_closed(given) {
-                bail!("Kothar cannot read this kind of file yet. Tell the user, and suggest saving it as PDF, .docx or .xlsx");
+            ensure!(path.exists(), "{given} does not exist");
+            if formats::is_zip(given) {
+                return Ok(format!("This is a packed file. To read what is in it, the user has to drop it on the chat. Tell them so. It has:\n{}", archive::names(&path)?));
+            }
+            if !formats::opens(&path)? {
+                let it = formats::describe(&formats::ending(&path));
+                bail!("Kothar cannot read this kind of file yet. It would need {}. Tell the user so, and do not guess what is in it", it.needs);
             }
             let Some(text) = read_text(&path)? else { bail!("{given} does not exist") };
-            Ok(part(&text, line_number(&args["from_line"])))
+            Ok(part(&folded(&text), line_number(&args["from_line"])))
         }
         "write_file" | "edit_file" => {
             let changes = reach.plan(tool, args)?;
@@ -226,7 +255,7 @@ pub fn call(reach: &Reach, approvals: &Approvals, tool: &str, args: &Value) -> R
                 if let Some(dir) = c.path.parent() {
                     std::fs::create_dir_all(dir)?;
                 }
-                std::fs::write(&c.path, c.after.unwrap_or_default())?;
+                std::fs::write(&c.path, make::bytes(&c.path, &c.after.unwrap_or_default())?)?;
             }
             Ok("Done.".into())
         }
@@ -305,7 +334,7 @@ fn ignore_first(dir: &Path, skip: bool) -> impl Iterator<Item = ignore::DirEntry
 }
 
 /// All files worth showing, as paths from `root` with "/" between folders.
-pub(crate) fn files(root: &Path) -> Vec<String> {
+pub fn files(root: &Path) -> Vec<String> {
     walk(root)
         .take(50_000)
         .filter(|e| e.file_type().is_some_and(|t| t.is_file()))
@@ -390,9 +419,11 @@ fn search(reach: &Reach, places: &[PathBuf], text: &str) -> Result<String> {
             documents::known_text(e.path())
         };
         let Some(body) = body else { continue };
-        for (i, line) in body.lines().enumerate() {
-            if line.to_lowercase().contains(&want) {
-                let line: String = line.trim().chars().take(200).collect();
+        for (i, line) in folded(&body).lines().enumerate() {
+            if let Some(at) = line.to_lowercase().find(&want) {
+                // Around the words, if the line is long.
+                let skip = if line.len() > 300 { line.chars().count().min(line[..line.floor_char_boundary(at)].chars().count()).saturating_sub(80) } else { 0 };
+                let line: String = line.trim().chars().skip(skip).take(300).collect();
                 out.push(format!("{name}:{}: {line}", i + 1));
             }
             if out.len() >= MAX_FOUND {
@@ -405,6 +436,34 @@ fn search(reach: &Reach, places: &[PathBuf], text: &str) -> Result<String> {
         out.push(format!("({left_out} documents were not searched yet. Search again to go on)"));
     }
     Ok(if out.is_empty() { format!("\"{text}\" is not in any file.") } else { out.join("\n") })
+}
+
+/// Some logs and data files are one endless line. Such a line comes in pieces,
+/// so that all of it can be found and read.
+pub(crate) fn folded(text: &str) -> Cow<'_, str> {
+    const LONG: usize = 4_000;
+    const PIECE: usize = 1_000;
+    if text.lines().all(|l| l.len() <= LONG) {
+        return text.into();
+    }
+    let mut out = String::with_capacity(text.len() + text.len() / PIECE);
+    for line in text.split_inclusive('\n') {
+        if line.len() <= LONG {
+            out += line;
+            continue;
+        }
+        let mut size = 0;
+        for c in line.chars() {
+            // After a space or sign if there is one, so that no number is cut.
+            if size >= PIECE && c != '\n' && (!out.ends_with(|b: char| b.is_alphanumeric() || b == '.') || size > PIECE + 200) {
+                out.push('\n');
+                size = 0;
+            }
+            out.push(c);
+            size += c.len_utf8();
+        }
+    }
+    out.into()
 }
 
 /// The lines from number `from` on, as they are, up to the limits.
@@ -468,8 +527,8 @@ fn definitions(reach: &Reach, commands: bool) -> Value {
         ),
         tool(
             "write_file",
-            "Create a file, or replace everything in it.",
-            &[("path", "File to write"), ("content", "All of its text")],
+            "Create a file, or replace everything in it. The ending of the name decides the kind: .pdf and .docx from Markdown, .xlsx from rows with commas, and any text file.",
+            &[("path", "File to write, such as notes.md or report.pdf"), ("content", "All of its text")],
             &["path", "content"],
             false,
         ),
@@ -694,6 +753,30 @@ mod tests {
         assert_eq!(ask(&reach, "read_file", json!({ "path": "@memo.txt" })), "No fee in May");
         reach.sources.clear();
         assert!(super::call(&reach, &none, "read_file", &json!({ "path": base.join("memo.txt") })).is_err(), "taken away");
+    }
+
+    #[test]
+    fn makes_documents_and_says_what_it_cannot_make() {
+        let (_t, root) = folder();
+        approved(&root, "write_file", json!({"path":"a.pdf","content":"# Steps\n\nTurn it on"})).unwrap();
+        assert!(documents::text(&root.join("a.pdf")).unwrap().contains("Turn it on"));
+        let again = plan(&root, "write_file", &json!({"path":"a.pdf","content":"New"})).unwrap();
+        assert!(again[0].before.as_ref().unwrap().contains("Turn it on"));
+        let no = |tool: &str, path: &str| plan(&root, tool, &json!({"path":path,"content":"x","find":"a","replace":"b"})).unwrap_err().to_string();
+        assert!(no("edit_file", "a.pdf").contains("call write_file now"));
+        assert!(no("write_file", "a.mp4").contains("cannot make pictures") && no("write_file", "a.pptx").contains(".pdf"));
+        std::fs::write(root.join("p.heic"), b"\0\x01").unwrap();
+        let none = Approvals::fresh(root.parent().unwrap().join("none")).unwrap();
+        assert!(call(&root, &none, "read_file", &json!({"path":"p.heic"})).unwrap_err().to_string().contains("see pictures"));
+    }
+
+    #[test]
+    fn endless_lines_come_in_pieces() {
+        let text = format!("short\n{}\nend", "12.345678,9.1;".repeat(1_000));
+        let f = folded(&text);
+        assert!(f.lines().count() > 10 && f.lines().all(|l| l.len() < 1_300) && f.lines().all(|l| l == "end" || l == "short" || l.ends_with([',', ';'])));
+        assert_eq!(f.replace('\n', ""), text.replace('\n', ""));
+        assert!(matches!(folded("a\nb"), Cow::Borrowed(_)));
     }
 
     #[test]

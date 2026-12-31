@@ -4,12 +4,16 @@
 pub mod agent;
 pub mod apple;
 pub mod approvals;
+pub mod archive;
 pub mod catalog;
 pub mod computer;
 pub mod documents;
 pub mod download;
+pub mod formats;
 pub mod helper;
 pub mod library;
+pub mod logs;
+pub mod make;
 pub mod llama;
 pub mod policy;
 pub mod project;

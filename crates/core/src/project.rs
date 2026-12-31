@@ -36,6 +36,26 @@ pub struct Skill {
     pub questions: Vec<&'static str>,
 }
 
+/// Asked by the app when the user drops something on a chat.
+pub const LOOK: &str = "In two to four short sentences: what did the user just add, and what stands out in it? \
+    Use only what the app gave you above, with its numbers. Do not open files, and do not offer help.";
+
+/// The app asks this, and not the user.
+pub fn by_app(text: &str) -> bool {
+    text == INTRODUCE || text == LOOK
+}
+
+/// What to offer the user to ask about what they added.
+pub fn questions_about(paths: &[PathBuf]) -> Vec<&'static str> {
+    let folder = paths.iter().find(|p| p.is_dir());
+    let zip = |p: &PathBuf| crate::formats::is_zip(&p.to_string_lossy());
+    let names: Vec<String> = match folder {
+        Some(f) => tools::files(f),
+        None => paths.iter().flat_map(|p| if zip(p) { crate::archive::names(p).unwrap_or_default().lines().map(str::to_owned).collect() } else { vec![p.to_string_lossy().into_owned()] }).collect(),
+    };
+    pick(&names).map(|s| s.questions).unwrap_or_default()
+}
+
 /// Asked by the app when a folder is opened, so that the user need not.
 pub const INTRODUCE: &str = "In two short sentences: what is this folder, and what is it for? \
     Use only the overview. Do not open files, name files or folders, or offer help.";
@@ -71,8 +91,11 @@ fn pick(files: &[String]) -> Option<Skill> {
     }
     let project = files.iter().any(|f| MANIFESTS.contains(&f.to_lowercase().as_str()) || f.contains(".xcodeproj/"));
     let half = files.len().div_ceil(2);
+    let logs = files.iter().filter(|f| crate::logs::is_log(f)).count();
     Some(skill(if files.is_empty() {
         return None;
+    } else if logs >= half && !project {
+        include_str!("../../../skills/folder-logs/SKILL.md")
     } else if web > 0 && !project && web + code + media >= half && web >= code {
         include_str!("../../../skills/folder-website/SKILL.md")
     } else if project || code >= 5 || code * 4 >= files.len() {
@@ -193,6 +216,10 @@ pub fn overview(root: &Path) -> String {
             out += &format!("\nYou cannot open {closed} of the files, because of their format. You know only their names. Say so if it matters.\n");
         }
     }
+    if skill.name == "folder-logs" {
+        let paths: Vec<_> = files.iter().map(|f| (f.clone(), root.join(f))).collect();
+        out += &format!("\n{}", crate::logs::facts(&paths));
+    }
     out += &format!("\nHow to work in a folder like this:\n{}\n", skill.advice);
     out
 }
@@ -268,7 +295,7 @@ fn search(all: &[(String, PathBuf)], question: &str, root: Option<&Path>, only_w
     let lower = question.to_lowercase();
     let deep = lower.split(|c: char| !c.is_alphanumeric()).any(|w| DEEP.contains(&w));
     let (window, most) = if deep { (DEEP_WINDOW, 2) } else { (WINDOW, MAX_PLACES) };
-    if question == INTRODUCE || (words.is_empty() && !deep) {
+    if by_app(question) || (words.is_empty() && !deep) {
         return String::new();
     }
     if words.is_empty() {
@@ -284,13 +311,14 @@ fn search(all: &[(String, PathBuf)], question: &str, root: Option<&Path>, only_w
         let size = path.metadata().map_or(u64::MAX, |m| m.len());
         let text = if documents::is_document(&path.to_string_lossy()) {
             documents::known_text(path)
-        } else if size > 400_000 || size > left {
+        } else if size > if crate::logs::is_log(name) { 5_000_000 } else { 400_000 } || size > left {
             None
         } else {
             left -= size;
             std::fs::read_to_string(path).ok()
         };
         let Some(text) = text else { continue };
+        let text = tools::folded(&text).into_owned();
         files.push((name, text.to_lowercase(), text));
     }
     // A word that is in few files says more than one that is everywhere.
@@ -338,7 +366,7 @@ fn search(all: &[(String, PathBuf)], question: &str, root: Option<&Path>, only_w
         return out;
     }
     for (_, name, start, text) in places.iter().take_while(|p| p.0 > top * 0.5).take(most) {
-        let part: Vec<String> = text.lines().skip(start.saturating_sub((window - WINDOW) / 4)).take(window).map(|l| l.chars().take(160).collect()).collect();
+        let part: Vec<String> = text.lines().skip(start.saturating_sub((window - WINDOW) / 4)).take(window).map(|l| l.chars().take(if crate::logs::is_log(name) { 400 } else { 160 }).collect()).collect();
         out += &format!("--- {name}, from line {} ---\n{}\n", start.saturating_sub((window - WINDOW) / 4) + 1, part.join("\n"));
     }
     out
@@ -354,7 +382,7 @@ pub(crate) fn all_papers(root: &Path, question: &str) -> Option<String> {
     let words = keywords(question);
     let polite = ["thank", "thanks", "hello", "okay", "great", "good", "nice", "yes"];
     let empty = words.iter().all(|w| polite.contains(&w.as_str()));
-    if question == INTRODUCE || empty && question.split_whitespace().count() < 5 {
+    if by_app(question) || empty && question.split_whitespace().count() < 5 {
         return None;
     }
     if pick(&files)?.name != "folder-paperwork" || asks_for_a_change(question) {
@@ -528,13 +556,33 @@ fn where_it_starts(root: &Path, window: usize) -> String {
 
 pub fn asks_for_a_change(question: &str) -> bool {
     let verbs = [
-        "add", "change", "collect", "convert", "correct", "create", "delete", "edit", "fix", "implement", "insert", "make", "move", "put",
+        "add", "build", "change", "collect", "convert", "correct", "create", "delete", "edit", "export", "fix", "generate", "implement", "insert", "make", "move", "produce", "put",
         "refactor", "remove", "rename", "replace", "rewrite", "save", "set", "sort", "translate", "update", "write",
     ];
     let lower = question.to_lowercase();
     let start = lower.split_whitespace().next().unwrap_or_default();
     let asks = ["how", "what", "why", "where", "which", "who", "when", "does", "is", "are", "explain"];
-    question != INTRODUCE && !lower.contains("suggest") && !asks.contains(&start) && lower.split(|c: char| !c.is_alphanumeric()).any(|w| verbs.contains(&w))
+    !by_app(question) && !lower.contains("suggest") && !asks.contains(&start) && lower.split(|c: char| !c.is_alphanumeric()).any(|w| verbs.contains(&w)) || asks_for_a_file(question)
+}
+
+/// Whether the user wants a new file, also in words such as "provide a PDF".
+pub fn asks_for_a_file(question: &str) -> bool {
+    let lower = question.to_lowercase();
+    let words: Vec<&str> = lower.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).collect();
+    let makes = [
+        "build", "convert", "create", "do", "export", "generate", "get", "give", "make", "need", "prepare", "produce", "provide", "put", "save", "send", "turn",
+        "want", "write",
+    ];
+    let kinds = ["file", "files", "pdf", "docx", "word", "xlsx", "excel", "spreadsheet", "csv", "md", "markdown", "html", "svg", "txt", "json"];
+    let asks = ["how", "what", "why", "where", "which", "who", "when", "does", "is", "are", "explain"];
+    if by_app(question) || asks.contains(words.first().unwrap_or(&"")) || !words.iter().any(|w| makes.contains(w)) {
+        return false;
+    }
+    // "a new PDF file" and "as csv", but not "the title in the file".
+    (1..words.len()).filter(|i| kinds.contains(&words[*i])).any(|i| {
+        let near = words[i.saturating_sub(4)..i].iter().rev().find(|w| ["a", "an", "new", "as", "into", "the", "this", "that", "my", "your", "each", "all", "in", "of", "from"].contains(w));
+        near.map_or(makes.contains(&words[i - 1]), |w| ["a", "an", "new", "as", "into"].contains(w))
+    })
 }
 
 /// The words that say what a text is about, without their endings.
@@ -745,6 +793,18 @@ mod tests {
         let (t, _) = project(&[("tests.txt", "x"), ("util.py", "def add(a, b):\n    return a - b\n")]);
         let r = related(&tools::canonical_root(t.path()).unwrap(), "Find a bug and suggest a fix", false);
         assert!(r.contains("return a - b"), "{r}");
+    }
+
+    #[test]
+    fn knows_when_a_file_is_wanted() {
+        for yes in ["Provide a new PDF file", "give me this as csv", "I need an Excel sheet of it", "Create pdf from the notes", "Turn the notes into a Word document"] {
+            assert!(asks_for_a_file(yes) && asks_for_a_change(yes), "{yes}");
+        }
+        for no in ["Make the title in the file bigger", "What is a PDF file?", "Give me the main points of this file", "Provide a summary", LOOK] {
+            assert!(!asks_for_a_file(no), "{no}");
+        }
+        assert!(asks_for_a_change("Generate tests") && !asks_for_a_change("Provide a summary"));
+        assert_eq!(pick(&["a.log".into(), "b.log".into(), "c.txt".into()]).unwrap().name, "folder-logs");
     }
 
     #[test]

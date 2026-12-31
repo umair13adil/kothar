@@ -41,12 +41,12 @@ const nameOf = (id) => (id === APPLE ? "Apple Intelligence" : (local(id) ?? offe
 /* Pages */
 
 function show(page) {
-  for (const id of ["welcome", "home", "threads", "skills", "models"]) $(id).hidden = id !== page;
+  for (const id of ["welcome", "home", "threads", "files", "skills", "models"]) $(id).hidden = id !== page;
   $("desk").hidden = page !== "thread";
   $("to-map").hidden = $("to-context").hidden = page !== "thread";
   $("bar").hidden = page === "welcome";
   $("to-chat").hidden = $("new").hidden = !thread;
-  for (const [id, p] of [["to-chat", "thread"], ["to-threads", "threads"], ["to-skills", "skills"], ["to-models", "models"]]) {
+  for (const [id, p] of [["to-chat", "thread"], ["to-threads", "threads"], ["to-files", "files"], ["to-skills", "skills"], ["to-models", "models"]]) {
     if (p === page) $(id).setAttribute("aria-current", "page");
     else $(id).removeAttribute("aria-current");
   }
@@ -56,9 +56,10 @@ function show(page) {
   }
   if (page === "home") drawLatest();
   if (page === "threads") drawThreads();
+  if (page === "files") drawFiles();
 }
 
-const pages = { welcome: "welcome-problem", home: "home-problem", models: "models-problem", skills: "skills-problem", threads: "threads-problem" };
+const pages = { welcome: "welcome-problem", home: "home-problem", models: "models-problem", skills: "skills-problem", threads: "threads-problem", files: "files-problem" };
 
 function problem(e) {
   const card = el("div", "card ask");
@@ -499,7 +500,7 @@ $("model").onchange = () => {
 
 /** `start` says which one, as the Rust side takes it. `saved` is a thread from
     the list. `from` is the name of the chat that a side chat starts from. */
-async function openThread(start, { saved = null, note = null, introduce: again = false, from = null } = {}) {
+async function openThread(start, { saved = null, note = null, introduce: again = false, added = false, from = null } = {}) {
   const mine = ++turn;
   if (!model) return show("models");
   const { keep = false, beside = null } = start;
@@ -543,7 +544,7 @@ async function openThread(start, { saved = null, note = null, introduce: again =
   }
   if (mine !== turn) return;
   loading(false);
-  Object.assign(thread, { folder: got.folder, sources: got.sources, mode: got.mode, parent: got.parent, tools: got.tools, missing: got.missing });
+  Object.assign(thread, { folder: got.folder, sources: got.sources, mode: got.mode, parent: got.parent, made: got.made, tools: got.tools, missing: got.missing });
   opened = got.id;
   named();
   drawTabs();
@@ -554,8 +555,12 @@ async function openThread(start, { saved = null, note = null, introduce: again =
   if (got.missing) add(el("p", "note", "The folder of this thread is not there any more, so Kothar can't work in it."));
   else if (got.folder && !got.tools) chatOnly(got.folder);
   if (got.undo) offerUndo();
+  drawMade();
+  askSupport(got.unknown);
+  const news = got.sources.length > 0 && (added || !!start.sources?.length);
   const fresh = got.folder && got.tools && got.questions.length && !chat.querySelector(".user") && !got.parent && (!keep || again);
-  if (fresh) getting = introduce(mine, got.questions);
+  if (news) getting = introduce(mine, got.questions, true);
+  else if (fresh) getting = introduce(mine, got.questions);
   else {
     busy(false);
     skillIdeas();
@@ -588,17 +593,17 @@ function chatOnly(folder) {
 }
 
 /** Says what a folder is about before the user asks. Typing stays possible. */
-async function introduce(mine, questions) {
-  busy(true, `Getting to know ${leaf(thread.folder)}`);
+async function introduce(mine, questions, look = false) {
+  busy(true, look ? "Looking at what you added" : `Getting to know ${leaf(thread.folder)}`);
   $("send").hidden = $("send").disabled = false;
   try {
-    await invoke("send", { skills: [] });
+    await invoke("send", { skills: [], look });
   } catch {
     // Only a welcome. The user can ask all the same.
   }
   getting = null;
   if (mine !== turn) return;
-  if (!on.length) for (const t of questions) idea(t);
+  if (!on.length || look) for (const t of questions) idea(t);
   skillIdeas();
   busy(false);
   addWaiting();
@@ -631,6 +636,7 @@ $("to-models").onclick = () => show("models");
 $("to-threads").onclick = () => show("threads");
 startSkills();
 startContext();
+startFiles();
 
 function add(node) {
   chat.append(node);
@@ -640,8 +646,8 @@ function add(node) {
 const down = () => { $("thread").scrollTop = $("thread").scrollHeight; };
 
 /** The logo, carved stroke by stroke. The strokes are those of mark.svg. */
-function carveLoader() {
-  if ($("carving").firstChild) return;
+function carveLoader(box) {
+  if (box.firstChild) return;
   const make = (tag, attributes) => {
     const n = document.createElementNS("http://www.w3.org/2000/svg", tag);
     for (const [k, v] of Object.entries(attributes)) n.setAttribute(k, v);
@@ -651,7 +657,7 @@ function carveLoader() {
   const strokes = ["M3 2h7L7.6 8v14H5.4V8z", "M22 3v7l-5.5-2.3L9.5 13l-1.200-1.800 7-4.700z", "M22 21v-7l-5.500 2.300L11 12.600l-1.300 1.700 5.600 3.900z"];
   svg.append(...strokes.map((d) => make("path", { d, class: "ghost" })), ...strokes.map((d, i) => make("path", { d, class: `cut cut${i}` })),
     ...[[5, 1.5], [21, 2.5], [21, 21.5]].map(([x, y], i) => make("path", { d: `M${x} ${y}l1.6.5-1.200 1.100z`, class: `chip-off cut${i}` })));
-  $("carving").append(svg);
+  box.append(svg);
 }
 
 /** The model is on its way. The user can write, and sends once it is here. */
@@ -667,7 +673,7 @@ function loading(on) {
   since = performance.now();
   $("loader-what").textContent = `Getting ${nameOf(model)} ready`;
   $("loader-note").textContent = "You can write already. Send works as soon as it is ready.";
-  carveLoader();
+  carveLoader($("carving"));
   down();
 }
 setInterval(() => {
@@ -675,13 +681,30 @@ setInterval(() => {
   if (!$("loader").hidden && s >= 8) $("loader-note").textContent = `You can write already. A large model takes a while the first time: ${s} s so far.`;
 }, 1000);
 
+/** What goes on now, for as long as the answer is not complete. */
+let job = null;
+function drawWorking() {
+  if (!job || $("working").hidden) return;
+  const now = performance.now();
+  const s = Math.round((now - job.since) / 1000);
+  const quiet = now - job.heard > 8000;
+  $("working-what").textContent = `${job.step ?? job.what}, ${s} s`;
+  $("working-note").textContent = quiet ? "Still at work. A long text or file shows up only when it is complete, and that can take a few minutes." : "";
+  $("working-note").hidden = !quiet;
+}
+setInterval(drawWorking, 1000);
+
 function busy(on, what = "Thinking") {
   $("send").disabled = on;
   $("send").hidden = on;
   $("stop").hidden = !on;
   $("working").hidden = !on;
-  $("working").textContent = `${what}…`;
-  if (on) down();
+  if (on) {
+    job = { what, since: performance.now(), heard: performance.now(), step: null };
+    carveLoader($("working-mark"));
+    drawWorking();
+    down();
+  }
   // Not if the user is at work somewhere else on the page.
   else if (!$("desk").hidden && [document.body, $("send"), $("stop")].includes(document.activeElement)) $("text").focus();
 }
@@ -716,6 +739,11 @@ function ask({ id, proposal }) {
     const c = proposal.changes[0];
     card.append(el("h2", "", c.before === null ? "Create this file?" : "Change this file?"));
     tile.append(el("strong", "", short(c.path)), lines(c.before, c.after));
+    const kind = c.path.match(/\.(pdf|docx|xlsx)$/i)?.[1].toLowerCase();
+    if (kind) {
+      const name = { pdf: "a PDF", docx: "a Word file", xlsx: "an Excel file" }[kind];
+      card.append(el("p", "", `Kothar makes ${name} from this text.${c.before === null ? "" : " It replaces the whole file, with its pictures and layout."}`));
+    }
   }
   const row = el("div", "row");
   const reply = async (allow) => {
@@ -859,6 +887,11 @@ function mapStep(step) {
   if (["working", "waiting"].includes(was) && was !== step.state) s.took = performance.now() - s.began;
   drawStep(s);
   mapDown(s.item);
+  if (job && step.state === "working") {
+    job.step = step.kind === "tool" ? step.title : step.kind === "answer" ? "Writes the answer" : null;
+    job.heard = performance.now();
+    drawWorking();
+  }
 }
 
 /** The words under the title of a step. */
@@ -966,6 +999,7 @@ function hear(e) {
   } else if (e.type === "memory") {
     mapMemory(e);
   } else if (e.type === "text") {
+    if (job) job.heard = performance.now();
     if (bubble || e.text.trim()) write((said) => said + e.text);
   } else if (e.type === "replace") {
     write(() => e.text);
@@ -980,6 +1014,10 @@ function hear(e) {
       looked.add(short(e.args.path));
       if (panel() === "context") drawContext();
     }
+  } else if (e.type === "made") {
+    bubble = null;
+    if (e.files.length) madeCard(e.files);
+    refreshMade();
   } else if (e.type === "auto") {
     bubble = null;
     changedAlone(e.proposal);
@@ -1021,13 +1059,17 @@ $("composer").onsubmit = async (ev) => {
     bubble = null;
   }
   let files = 0;
+  let failed = false;
+  const began = performance.now();
   try {
-    files = await invoke("send", { text, skills: on });
+    files = await invoke("send", { text, skills: on, look: false });
   } catch (e) {
+    failed = true;
     if (mine === turn) problem(e);
   }
   if (mine !== turn) return; // Another model or thread took over.
   for (const n of chat.querySelectorAll(".ask .row")) n.closest(".ask").remove();
+  if (!failed) add(el("div", "step", `Finished in ${seconds(performance.now() - began)}`));
   if (files) offerUndo();
   offerPlan();
   busy(false);
@@ -1045,6 +1087,7 @@ function offerUndo() {
       const done = await invoke("undo", { anyway });
       if (done.type === "changed") return later(done.files);
       card.replaceWith(el("div", "step", "Undone. The files are as they were."));
+      refreshMade();
     } catch (e) {
       b.disabled = false;
       problem(e);
