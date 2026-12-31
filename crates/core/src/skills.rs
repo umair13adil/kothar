@@ -216,6 +216,7 @@ fn parse(text: &str, own: bool) -> Result<Skill> {
         body.len()
     );
     let slug: Vec<String> = name.to_lowercase().split(|c: char| !c.is_ascii_alphanumeric()).filter(|p| !p.is_empty()).map(str::to_owned).collect();
+    ensure!(name.chars().any(char::is_alphanumeric), "This skill has no name that Kothar can use.");
     // A name in another script still needs an id that is a safe folder name.
     let slug = if slug.is_empty() { hash(&name) } else { slug.join("-").chars().take(60).collect() };
     let title = if own && name.chars().any(|c| !matches!(c, 'a'..='z' | '0'..='9' | '-' | '_')) {

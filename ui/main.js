@@ -227,6 +227,7 @@ function drawSaved(t) {
 
 function closeThread() {
   turn++;
+  loading(false);
   thread = opened = null;
   waitingFor = [];
   mapClear();
@@ -526,8 +527,7 @@ async function openThread(start, { saved = null, note = null, introduce: again =
   if (saved) drawSaved(saved);
   named();
   show("thread");
-  busy(true, `Getting ${nameOf(model)} ready`);
-  $("stop").hidden = true;
+  loading(true);
   let got;
   try {
     if (!(await ready)) throw "The model did not start. Choose another one under Models.";
@@ -535,12 +535,14 @@ async function openThread(start, { saved = null, note = null, introduce: again =
     got = await invoke("open_thread", { start });
   } catch (e) {
     if (mine !== turn) return;
+    loading(false);
     busy(false);
     $("send").disabled = true;
     if (!chat.querySelector(".ask")) problem(e);
     return;
   }
   if (mine !== turn) return;
+  loading(false);
   Object.assign(thread, { folder: got.folder, sources: got.sources, mode: got.mode, parent: got.parent, tools: got.tools, missing: got.missing });
   opened = got.id;
   named();
@@ -637,6 +639,42 @@ function add(node) {
 }
 const down = () => { $("thread").scrollTop = $("thread").scrollHeight; };
 
+/** The logo, carved stroke by stroke. The strokes are those of mark.svg. */
+function carveLoader() {
+  if ($("carving").firstChild) return;
+  const make = (tag, attributes) => {
+    const n = document.createElementNS("http://www.w3.org/2000/svg", tag);
+    for (const [k, v] of Object.entries(attributes)) n.setAttribute(k, v);
+    return n;
+  };
+  const svg = make("svg", { viewBox: "0 0 24 24" });
+  const strokes = ["M3 2h7L7.6 8v14H5.4V8z", "M22 3v7l-5.5-2.3L9.5 13l-1.200-1.800 7-4.700z", "M22 21v-7l-5.500 2.300L11 12.600l-1.300 1.700 5.600 3.900z"];
+  svg.append(...strokes.map((d) => make("path", { d, class: "ghost" })), ...strokes.map((d, i) => make("path", { d, class: `cut cut${i}` })),
+    ...[[5, 1.5], [21, 2.5], [21, 21.5]].map(([x, y], i) => make("path", { d: `M${x} ${y}l1.6.5-1.200 1.100z`, class: `chip-off cut${i}` })));
+  $("carving").append(svg);
+}
+
+/** The model is on its way. The user can write, and sends once it is here. */
+let since = 0;
+function loading(on) {
+  busy(false);
+  $("send").disabled = on;
+  $("send").classList.toggle("loading", on);
+  $("send").setAttribute("aria-busy", on);
+  $("send").title = on ? "Works as soon as the model is ready" : "";
+  $("loader").hidden = !on;
+  if (!on) return;
+  since = performance.now();
+  $("loader-what").textContent = `Getting ${nameOf(model)} ready`;
+  $("loader-note").textContent = "You can write already. Send works as soon as it is ready.";
+  carveLoader();
+  down();
+}
+setInterval(() => {
+  const s = Math.round((performance.now() - since) / 1000);
+  if (!$("loader").hidden && s >= 8) $("loader-note").textContent = `You can write already. A large model takes a while the first time: ${s} s so far.`;
+}, 1000);
+
 function busy(on, what = "Thinking") {
   $("send").disabled = on;
   $("send").hidden = on;
@@ -644,7 +682,8 @@ function busy(on, what = "Thinking") {
   $("working").hidden = !on;
   $("working").textContent = `${what}…`;
   if (on) down();
-  else if (!$("desk").hidden) $("text").focus();
+  // Not if the user is at work somewhere else on the page.
+  else if (!$("desk").hidden && [document.body, $("send"), $("stop")].includes(document.activeElement)) $("text").focus();
 }
 
 /** Shows the changed lines, with everything that stays the same left out. */
