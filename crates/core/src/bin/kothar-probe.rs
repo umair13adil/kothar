@@ -310,7 +310,8 @@ fn check_edit(engines: &Path, models: &Path, model: &str) -> Result<()> {
     let dir = fresh_folder("edit")?;
     let file = dir.join("notes.txt");
     let start = "Shopping\n- milk\n- egs\n";
-    let prompt = "Fix the spelling mistake in notes.txt.";
+    // Exact words: this checks the approval, not if a small model can spell.
+    let prompt = "In notes.txt change egs to eggs.";
     let limit = Duration::from_secs(400);
 
     std::fs::write(&file, start)?;
