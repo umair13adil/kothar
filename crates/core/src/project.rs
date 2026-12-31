@@ -563,13 +563,18 @@ fn where_it_starts(root: &Path, window: usize) -> String {
 
 pub fn asks_for_a_change(question: &str) -> bool {
     let verbs = [
-        "add", "build", "change", "collect", "convert", "correct", "create", "delete", "edit", "export", "fix", "generate", "implement", "insert", "make", "move", "produce", "put",
+        "add", "build", "change", "collect", "convert", "correct", "create", "delete", "edit", "export", "fix", "generate", "implement", "insert", "make", "repair", "move", "produce", "put",
         "refactor", "remove", "rename", "replace", "rewrite", "save", "set", "sort", "translate", "update", "write",
     ];
     let lower = question.to_lowercase();
     let start = lower.split_whitespace().next().unwrap_or_default();
     let asks = ["how", "what", "why", "where", "which", "who", "when", "does", "is", "are", "explain"];
-    !by_app(question) && !lower.contains("suggest") && !asks.contains(&start) && lower.split(|c: char| !c.is_alphanumeric()).any(|w| verbs.contains(&w)) || asks_for_a_file(question)
+    // "How many are there? Write the number in count.txt."
+    let then = lower.split(['.', '?', '!', '\n']).skip(1).any(|s| s.split_whitespace().find(|w| !["please", "then", "and", "now"].contains(w)).is_some_and(|w| verbs.contains(&w)));
+    // "Summarize meeting.md in summary.md."
+    let files: Vec<&str> = lower.split_whitespace().filter(|w| w.trim_end_matches(['.', ',', '!']).rsplit_once('.').is_some_and(|(a, e)| !a.is_empty() && crate::formats::known(e).is_some())).collect();
+    let into = files.len() > 1 && ["summarize", "summarise", "extract", "list", "collect", "copy"].contains(&start) && [" in ", " into ", " to ", " as "].iter().any(|w| lower.contains(&format!("{w}{}", files[files.len() - 1])));
+    !by_app(question) && (then || into) || !by_app(question) && !lower.contains("suggest") && !asks.contains(&start) && lower.split(|c: char| !c.is_alphanumeric()).any(|w| verbs.contains(&w)) || asks_for_a_file(question)
 }
 
 /// Whether the user only asks something.
@@ -803,6 +808,9 @@ mod tests {
         assert_eq!(related(&root, "Thanks!", false), "");
         assert_eq!(related(&root, INTRODUCE, false), "");
         assert!(asks_for_a_change("Please rename a.txt to b.txt") && !asks_for_a_change("How do I add a page?"));
+        assert!(asks_for_a_change("How many are there? Write the number in count.txt.") && asks_for_a_change("It should divide by 100. Repair it"));
+        assert!(asks_for_a_change("Summarize meeting.md in summary.md.") && !asks_for_a_change("Summarize meeting.md."));
+        assert!(!asks_for_a_change("Why does it fail? I tried to add a page."));
         let (t, _) = project(&[("tests.txt", "x"), ("util.py", "def add(a, b):\n    return a - b\n")]);
         let r = related(&tools::canonical_root(t.path()).unwrap(), "Find a bug and suggest a fix", false);
         assert!(r.contains("return a - b"), "{r}");
