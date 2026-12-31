@@ -65,6 +65,8 @@ Run these on your own computer before you open a pull request. The automatic bui
 2. Keep it under 1,500 characters. It is read by small models, so say what to do in a few plain steps.
 3. Add it to `GALLERY` in `crates/core/src/skills.rs`, a drawing to `seals` in `ui/skills.js`, and a job to `SKILL_TASKS` in `kothar-probe.rs`.
 
+Skills that people write in the app are kept in the same format in the app's data folder, and show up under My Skills. Their icons are drawn from a number, by `carve` in `ui/skills.js`.
+
 ## Rules that keep it safe
 
 - A skill gets no more than its card shows. While it does its job, `policy.rs` refuses the rest, whatever the model says.

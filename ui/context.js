@@ -137,13 +137,15 @@ async function pickSources(directory) {
 
 /* Dropping. The system gives the paths, and nothing is copied. */
 
-const dropsHere = () => !$("desk").hidden || !$("home").hidden;
+const dropsHere = () => !$("desk").hidden || !$("home").hidden || !$("skills").hidden;
 function dropping(yes) {
+  $("drop-note").textContent = $("skills").hidden ? "Drop to add it. Kothar keeps only the path." : "Drop an .md file to make a skill from it.";
   document.body.classList.toggle("dropping", yes && dropsHere());
 }
 function dropped(paths) {
   dropping(false);
   if (!paths?.length || !dropsHere()) return;
+  if (!$("skills").hidden) return skillFile(paths[0]);
   if ($("desk").hidden) openThread({ sources: paths });
   else {
     showPanel("context");

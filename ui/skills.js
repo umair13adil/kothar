@@ -22,10 +22,45 @@ const seals = {
   "readme-writer": ["#0b5c76", "#fff", "M7.5 9.0L16.5 9.0L13.3 16.6L13.3 39.0L10.7 39.0L10.7 16.6ZM20.0 16.5L20.0 7.5L27.6 10.7L38.0 10.7L38.0 13.3L27.6 13.3ZM31.5 20.0L40.5 20.0L37.3 27.6L37.3 39.0L34.7 39.0L34.7 27.6Z"],
   "email-writer": ["#f7b7a5", "#0f2f46", "M5.8 16.9L10.2 9.1L15.3 15.7L25.1 21.4L23.8 23.6L14.0 18.0ZM37.8 9.1L42.2 16.9L34.0 18.0L24.2 23.6L22.9 21.4L32.7 15.7ZM9.0 40.5L9.0 31.5L16.6 34.7L39.0 34.7L39.0 37.3L16.6 37.3Z"],
   "quote-finder": ["#8fcfe8", "#0f2f46", "M9.5 9.0L18.5 9.0L15.3 16.6L15.3 23.0L12.7 23.0L12.7 16.6ZM18.5 9.0L27.5 9.0L24.3 16.6L24.3 23.0L21.7 23.0L21.7 16.6ZM9.0 40.5L9.0 31.5L16.6 34.7L39.0 34.7L39.0 37.3L16.6 37.3Z"],
-  "": ["#0f2f46", "#c5e8e2", "M19.5 24.0L28.5 24.0L25.3 31.6L25.3 40.0L22.7 40.0L22.7 31.6ZM24.0 19.5L24.0 28.5L16.4 25.3L8.0 25.3L8.0 22.7L16.4 22.7ZM28.5 24.0L19.5 24.0L22.7 16.4L22.7 8.0L25.3 8.0L25.3 16.4ZM24.0 28.5L24.0 19.5L31.6 22.7L40.0 22.7L40.0 25.3L31.6 25.3Z"],
 };
-function seal(id) {
-  const [ground, ink, shape] = seals[id] ?? seals[""];
+
+/** An icon for a skill of the user's, always the same for the same number:
+    a few strokes of the chisel, in colours of the app. */
+function carve(seed) {
+  let a = seed >>> 0;
+  const random = () => { // Mulberry32: small, and even enough for this.
+    a = (a + 0x6d2b79f5) >>> 0;
+    let t = Math.imul(a ^ (a >>> 15), a | 1);
+    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+  const pick = (list) => list[Math.floor(random() * list.length)];
+  const [ground, ink] = pick([["#0b5c76", "#fff"], ["#ff8e72", "#0f2f46"], ["#0f2f46", "#c5e8e2"], ["#1e7f78", "#fff"], ["#f7b7a5", "#0f2f46"], ["#8fcfe8", "#0f2f46"]]);
+  // One stroke: a wide head that runs into a thin line.
+  const stroke = (x, y, angle, length) => [[0, -4.5], [7.6, -1.3], [length, -1.3], [length, 1.3], [7.6, 1.3], [0, 4.5]]
+    .map(([u, v]) => [x + u * Math.cos(angle) - v * Math.sin(angle), y + u * Math.sin(angle) + v * Math.cos(angle)].map((n) => n.toFixed(1)).join(" "))
+    .join("L");
+  const turn = pick([0, 1, 2, 3]) * (Math.PI / 2);
+  const about = (x, y, angle, length) => { // Turns the whole picture around its middle.
+    const [u, v] = [x - 24, y - 24];
+    return `M${stroke(24 + u * Math.cos(turn) - v * Math.sin(turn), 24 + u * Math.sin(turn) + v * Math.cos(turn), angle + turn, length)}Z`;
+  };
+  const long = () => 17 + random() * 14;
+  const slant = pick([-1, 1]) * (Math.PI / 4);
+  const shape = pick([
+    () => [13, 24, 35].map((y) => about(9, y, 0, long())), // Lines of writing.
+    () => [14, 24, 34].map((x) => about(x, 9, Math.PI / 2, long())),
+    () => [about(9, 13, 0, 30), about(pick([14, 24, 34]), 19, Math.PI / 2, 20), about(pick([14, 34]), 19, Math.PI / 2, 20)],
+    () => [about(24 - 11, 24 - 11 * Math.sign(slant), slant, 31), about(9, slant > 0 ? 37 : 11, 0, 18), about(39, slant > 0 ? 11 : 37, Math.PI, 14)],
+    () => [0, 1, 2, 3].slice(0, pick([3, 4])).map((n) => about(24 + 5 * Math.cos(n * Math.PI / 2 + slant), 24 + 5 * Math.sin(n * Math.PI / 2 + slant), n * Math.PI / 2 + slant, 13)), // A star.
+  ])().join("");
+  return [ground, ink, shape];
+}
+/** For a skill that came without a number for its icon. */
+const seedOf = (id) => [...id].reduce((h, c) => Math.imul(h ^ c.codePointAt(0), 16777619), 2166136261) >>> 0;
+
+function seal(id, seed = skill(id)?.icon ?? seedOf(id)) {
+  const [ground, ink, shape] = seals[id] ?? carve(seed);
   const make = (tag, attributes) => {
     const n = document.createElementNS("http://www.w3.org/2000/svg", tag);
     for (const [k, v] of Object.entries(attributes)) n.setAttribute(k, v);
@@ -92,6 +127,7 @@ function skillCard(s) {
   b.setAttribute("aria-pressed", has);
   b.setAttribute("aria-label", `${has ? "On, tap to turn off" : "Add"}: ${s.title}`);
   top.append(seal(s.id), el("span", "gap"));
+  const own = el("div", "row own");
   if (s.own) {
     const r = button("Remove", "plain", async () => {
       try {
@@ -102,12 +138,15 @@ function skillCard(s) {
       }
     });
     r.setAttribute("aria-label", `Remove ${s.title} from Kothar`);
-    top.append(r);
+    const change = button("Edit", "plain", () => writeSkill({ id: s.id, name: s.title, about: s.about, text: s.text, icon: s.icon ?? seedOf(s.id), access: s.access.commands ? "read change commands" : s.access.change ? "read change" : "read" }));
+    change.setAttribute("aria-label", `Edit ${s.title}`);
+    own.append(change, r);
   }
   top.append(b);
   card.append(top, el("h2", "", s.title), el("p", "", s.about));
-  if (s.own) card.append(el("p", "muted", "Added by you. Nobody reviewed it."));
+  if (s.own) card.append(el("p", "muted", s.mine ? "Made by you." : "Added by you. Nobody reviewed it."));
   card.append(touches(s));
+  if (s.own) card.append(own);
   return card;
 }
 
@@ -116,8 +155,8 @@ function drawSkills() {
   const what = el("strong", "", next ? "your next thread" : $("title").textContent);
   $("skills-for").replaceChildren("One tap adds a skill to ", what, ". Another tap takes it out.");
   const groups = ["All", "Documents", "Writing", "Research", "Code"];
-  if (skills.some((s) => s.own)) groups.push("Yours");
-  else if (group === "Yours") group = "All";
+  if (skills.some((s) => s.own)) groups.push("My Skills");
+  else if (group === "My Skills") group = "All";
   $("groups").replaceChildren(...groups.map((g) => {
     const b = button(g, g === group ? "" : "soft", () => {
       group = g;
@@ -130,7 +169,7 @@ function drawSkills() {
   const words = $("skill-search").value.toLowerCase().split(/\s+/).filter(Boolean);
   const some = skills.filter((s) => {
     const text = `${s.title} ${s.about} ${s.group}`.toLowerCase();
-    return (group === "All" || (group === "Yours" ? s.own : s.group === group)) && words.every((w) => text.includes(w));
+    return (group === "All" || (group === "My Skills" ? s.own : s.group === group)) && words.every((w) => text.includes(w));
   });
   $("gallery").replaceChildren(...some.map(skillCard));
   $("no-skill").hidden = some.length > 0;
@@ -175,6 +214,57 @@ function skillIdeas() {
   if ($("ideas") && !$("ideas").children.length) $("ideas").remove();
 }
 
+/* Writing one */
+
+let draft = {}; // The parts of the form that are not in a field: { id, icon }.
+const newIcon = () => crypto.getRandomValues(new Uint32Array(1))[0];
+
+function drawIcon() {
+  $("write-seal").replaceChildren(seal(null, draft.icon));
+}
+function fillIn(d) {
+  $("write-name").value = d.name ?? "";
+  $("write-about").value = d.about ?? "";
+  $("write-text").value = d.text ?? "";
+  $("write-access").value = d.access || "read change";
+}
+function writeSkill(d = {}) {
+  draft = { id: d.id ?? null, icon: d.icon || newIcon() };
+  fillIn(d);
+  $("write-title").textContent = d.id ? "Edit your skill" : "Create a skill";
+  $("write-problem").textContent = "";
+  drawIcon();
+  if (!$("write-dialog").open) $("write-dialog").showModal();
+  $("write-name").focus();
+}
+/** The text of a Markdown file, to look at and change before it is saved. */
+async function skillFile(path) {
+  if (!$("write-dialog").open) writeSkill();
+  try {
+    const d = await invoke("read_skill_file", { path });
+    // What the user has typed already stays.
+    fillIn({ ...d, name: $("write-name").value.trim() || d.name, about: $("write-about").value.trim() || d.about });
+    if (d.icon && !draft.id) draft.icon = d.icon;
+    drawIcon();
+    $("write-problem").textContent = "";
+  } catch (e) {
+    $("write-problem").textContent = String(e);
+  }
+}
+async function saveSkill() {
+  try {
+    const { id, icon } = draft;
+    const saved = await invoke("save_skill", { draft: { id, icon, name: $("write-name").value, about: $("write-about").value, text: $("write-text").value, access: $("write-access").value } });
+    $("write-dialog").close();
+    group = "My Skills";
+    $("skill-search").value = "";
+    await loadSkills();
+    document.querySelector(`[data-skill="${saved}"]`)?.focus();
+  } catch (e) {
+    $("write-problem").textContent = String(e);
+  }
+}
+
 /* Adding one that is not in the gallery */
 
 async function lookAt(from) {
@@ -214,6 +304,14 @@ function startSkills() {
   $("to-skills").onclick = () => openSkills(!$("home").hidden ? "home" : !$("desk").hidden ? "thread" : null);
   $("skill-search").oninput = drawSkills;
   $("skills-done").onclick = () => (forNext || !thread ? show("home") : show("thread"));
+  $("skill-new").onclick = () => writeSkill();
+  $("write-shuffle").onclick = () => { draft.icon = newIcon(); drawIcon(); };
+  $("write-close").onclick = () => $("write-dialog").close();
+  $("write-form").onsubmit = (ev) => { ev.preventDefault(); saveSkill(); };
+  $("write-file").onclick = async () => {
+    const path = await open({ title: "Markdown file", filters: [{ name: "Markdown", extensions: ["md", "markdown", "txt"] }] });
+    if (path) skillFile(path);
+  };
   $("skill-own").onclick = () => {
     $("skill-from").value = "";
     $("skill-found").replaceChildren();

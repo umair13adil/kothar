@@ -72,6 +72,10 @@ pub struct Skill {
     pub compares: bool,
     /// The user added it from a folder or link. Nobody reviewed it.
     pub own: bool,
+    /// The user wrote it in Kothar.
+    pub mine: bool,
+    /// The number its icon is drawn from, for one the user wrote.
+    pub icon: Option<u32>,
     /// What the model is told.
     pub text: String,
 }
@@ -84,6 +88,11 @@ impl Skill {
             return None;
         }
         Some(asked[start.len()..].trim_start_matches(':').trim())
+    }
+
+    /// Different once the user has edited it, so that the model is told again.
+    pub fn known_as(&self) -> String {
+        format!("{} {}", self.id, hash(&self.text))
     }
 
     /// Whether to tell the model about it with this message. A small model
@@ -123,6 +132,7 @@ pub fn all(own: &Path) -> Vec<Skill> {
         .filter_map(|d| {
             let id = d.file_name().into_string().ok().filter(|id| is_own(id))?;
             let mut s = parse(&std::fs::read_to_string(d.path().join("SKILL.md")).ok()?, true).ok()?;
+            s.mine = d.path().join(MINE).exists();
             s.id = id;
             Some(s)
         })
@@ -160,7 +170,7 @@ pub fn access(on: &[Skill], asked: &str) -> Access {
 pub fn brief(on: &[Skill], asked: &str, known: &mut Vec<String>, tools: bool) -> Vec<(String, String)> {
     let mut out = Vec::new();
     let titles = |some: &[&Skill]| some.iter().map(|s| format!("\"{}\"", s.title)).collect::<Vec<_>>().join(", ");
-    let (still, new): (Vec<&Skill>, Vec<&Skill>) = on.iter().filter(|s| s.fits(asked)).partition(|s| known.contains(&s.id));
+    let (still, new): (Vec<&Skill>, Vec<&Skill>) = on.iter().filter(|s| s.fits(asked)).partition(|s| known.contains(&s.known_as()));
     for s in &new {
         out.push((
             format!("Skill: {}", s.title),
@@ -171,7 +181,7 @@ pub fn brief(on: &[Skill], asked: &str, known: &mut Vec<String>, tools: bool) ->
         out.push(("Reminder of the skills".into(), format!("Go on to do {} the way you were told.\n", titles(&still))));
     }
     let all: Vec<&Skill> = on.iter().collect();
-    if known.iter().any(|id| !on.iter().any(|s| s.id == *id)) {
+    if known.iter().any(|id| !on.iter().any(|s| id.split(' ').next() == Some(&s.id))) {
         let left = if on.is_empty() { "Work as always again".into() } else { format!("The only special jobs now are {}", titles(&all)) };
         out.push(("A skill was turned off".into(), format!("{left}. Forget how to do the other jobs.\n")));
     }
@@ -182,8 +192,8 @@ pub fn brief(on: &[Skill], asked: &str, known: &mut Vec<String>, tools: bool) ->
             format!("Now you can only {}. If the user asks for more, say that they can turn off {} at the message box.\n", access.words(), titles(&all)),
         ));
     }
-    known.retain(|id| on.iter().any(|s| s.id == *id));
-    known.extend(new.iter().map(|s| s.id.clone()));
+    known.retain(|id| on.iter().any(|s| s.known_as() == *id));
+    known.extend(new.iter().map(|s| s.known_as()));
     out
 }
 
@@ -206,14 +216,18 @@ fn parse(text: &str, own: bool) -> Result<Skill> {
         body.len()
     );
     let slug: Vec<String> = name.to_lowercase().split(|c: char| !c.is_ascii_alphanumeric()).filter(|p| !p.is_empty()).map(str::to_owned).collect();
-    ensure!(!slug.is_empty(), "This skill has no name that Kothar can use.");
-    let slug: String = slug.join("-").chars().take(60).collect();
-    let title = if own || get("kothar-title").is_empty() {
+    // A name in another script still needs an id that is a safe folder name.
+    let slug = if slug.is_empty() { hash(&name) } else { slug.join("-").chars().take(60).collect() };
+    let title = if own && name.chars().any(|c| !matches!(c, 'a'..='z' | '0'..='9' | '-' | '_')) {
+        // Already written for people.
+        let mut c = name.chars();
+        c.next().map(|f| f.to_uppercase().collect::<String>() + c.as_str()).unwrap_or_default().chars().take(60).collect()
+    } else if own || get("kothar-title").is_empty() {
         let words = name.replace(['-', '_'], " ");
         let mut c = words.chars();
         c.next().map(|f| f.to_uppercase().collect::<String>() + c.as_str()).unwrap_or_default().chars().take(60).collect()
     } else {
-        get("kothar-title")
+        get("kothar-title").chars().take(60).collect()
     };
     // One that does not say what it needs gets what a thread has without it.
     let access = match head.get("kothar-access") {
@@ -231,6 +245,8 @@ fn parse(text: &str, own: bool) -> Result<Skill> {
         reads: !own && !get("kothar-reads").is_empty(),
         compares: !own && get("kothar-reads") == "two files",
         own,
+        mine: false,
+        icon: get("kothar-icon").parse().ok(),
         text: body.into(),
     })
 }
@@ -303,15 +319,95 @@ pub fn look(from: &str) -> Result<Found> {
     Ok(Found { skill: parse(&file, true)?, others, file })
 }
 
-/// Keeps a copy of a skill the user looked at. Returns its id.
+/// In the folder of a skill that the user wrote in Kothar.
+const MINE: &str = "made-here";
+
+/// Keeps a copy of a skill the user looked at. Returns its id. It takes the
+/// place of an older copy, but never of one that the user wrote.
 pub fn add(own: &Path, found: &Found) -> Result<String> {
-    let dir = own.join(&found.skill.id);
+    let id = free(&found.skill.id, |id| own.join(id).join(MINE).exists());
+    write(own, &id, &found.file)?;
+    Ok(id)
+}
+
+fn free(id: &str, taken: impl Fn(&str) -> bool) -> String {
+    std::iter::once(id.to_owned()).chain((2..).map(|n| format!("{id}-{n}"))).find(|id| !taken(id)).expect("some number is free")
+}
+
+fn write(own: &Path, id: &str, file: &str) -> Result<()> {
+    let dir = own.join(id);
     std::fs::create_dir_all(&dir)?;
     // Next to it first, so a crash cannot leave half a file.
     let new = dir.join("SKILL.md.new");
-    std::fs::write(&new, &found.file)?;
-    std::fs::rename(new, dir.join("SKILL.md"))?;
-    Ok(found.skill.id.clone())
+    std::fs::write(&new, file)?;
+    Ok(std::fs::rename(new, dir.join("SKILL.md"))?)
+}
+
+/// A skill as the user writes it in the form.
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct Draft {
+    /// Of the one that is changed. `None` for a new one.
+    pub id: Option<String>,
+    pub name: String,
+    pub about: String,
+    pub text: String,
+    /// As in `kothar-access`.
+    pub access: String,
+    pub icon: u32,
+}
+
+/// Fills in the form from a Markdown file: a skill, or any text.
+pub fn from_file(path: &Path) -> Result<Draft> {
+    let md = path.extension().is_some_and(|e| ["md", "markdown", "txt"].iter().any(|x| e.eq_ignore_ascii_case(x)));
+    ensure!(md && path.is_file(), "Choose a Markdown file, with a name that ends in .md.");
+    ensure!(path.metadata()?.len() <= MAX_FILE, "This file is too large for a skill.");
+    let text = std::fs::read_to_string(path).context("Kothar could not read this file as text.")?;
+    if let Ok(s) = parse(&text, true) {
+        let access = if s.access == Access::ALL { "read change commands" } else if s.access.change { "read change" } else { "read" };
+        return Ok(Draft { id: None, name: s.title, about: s.about, text: s.text, access: access.into(), icon: s.icon.unwrap_or_default() });
+    }
+    let text = text.trim_start_matches('\u{feff}').replace("\r\n", "\n").trim().to_owned();
+    let heading = text.lines().find_map(|l| l.strip_prefix("# ")).map(str::trim).filter(|h| !h.is_empty());
+    let name = heading.map_or_else(|| path.file_stem().unwrap_or_default().to_string_lossy().replace(['-', '_'], " "), str::to_owned);
+    Ok(Draft { name: name.chars().take(60).collect(), text, access: "read change".into(), ..Default::default() })
+}
+
+/// Keeps a skill the user wrote, as a SKILL.md like any other. Returns its id.
+pub fn save(own: &Path, d: &Draft) -> Result<String> {
+    let line = |t: &str| t.split_whitespace().collect::<Vec<_>>().join(" ");
+    let (name, text) = (line(&d.name), d.text.trim());
+    ensure!(!name.is_empty(), "Give the skill a name.");
+    ensure!(name.chars().count() <= 60, "The name is too long. 60 letters is the most.");
+    ensure!(!text.is_empty(), "Write what the skill should do, or choose an .md file.");
+    let about = match line(&d.about) {
+        a if a.is_empty() => {
+            let first = text.lines().map(|l| l.trim_start_matches(['#', '-', '*', ' ']).trim()).find(|l| !l.is_empty() && *l != name).unwrap_or(&name);
+            first.chars().take(140).collect()
+        }
+        a => a,
+    };
+    let quote = |t: &str| format!("\"{}\"", t.replace('"', "\\\""));
+    let words: Vec<&str> = d.access.split_whitespace().filter(|w| ["read", "change", "commands"].contains(w)).collect();
+    let file = format!(
+        "---\nname: {}\ndescription: {}\nmetadata:\n  kothar-access: {}\n  kothar-icon: {}\n---\n{text}\n",
+        quote(&name), quote(&about), quote(&words.join(" ")), d.icon
+    );
+    let skill = parse(&file, true)?;
+    if let Some(id) = &d.id {
+        ensure!(is_own(id) && own.join(id).join("SKILL.md").exists(), "Kothar does not know that skill.");
+        write(own, id, &file)?;
+        return Ok(id.clone());
+    }
+    let id = free(&skill.id, |id| own.join(id).exists());
+    write(own, &id, &file)?;
+    std::fs::write(own.join(&id).join(MINE), "")?;
+    Ok(id)
+}
+
+fn hash(text: &str) -> String {
+    use sha2::{Digest, Sha256};
+    Sha256::digest(text).iter().take(6).map(|b| format!("{b:02x}")).collect()
 }
 
 /// Deletes Kothar's copy of one of the user's own skills.
@@ -455,6 +551,38 @@ mod tests {
         for bad in ["http://github.com/a/b", "https://github.com/a", "https://example.com/a/b", "https://localhost/a/b/c", "https://github.com/a/b/tree/../../c", "https://github.com@evil.com/a/b"] {
             assert!(raw_link(bad).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn keeps_a_skill_the_user_wrote() {
+        let t = tempfile::tempdir().unwrap();
+        let own = t.path().join("own");
+        let mut d = Draft { name: "My \"weekly\" report: short".into(), text: "# Report\n\nWrite five lines.\n---\nNo more.".into(), access: "read".into(), icon: 77, ..Default::default() };
+        let id = save(&own, &d).unwrap();
+        let get = |id: &str| all(&own).into_iter().find(|s| s.id == id).unwrap();
+        let s = get(&id);
+        assert_eq!((s.title.as_str(), s.about.as_str(), s.text.as_str(), s.icon), (d.name.as_str(), "Report", d.text.as_str(), Some(77)));
+        assert!(s.own && s.mine && s.access == Access::default());
+        let other = Found { skill: parse(&format!("---\nname: {id}\ndescription: x\n---\ny"), true).map(|s| Skill { id: id.clone(), ..s }).unwrap(), others: 0, file: "---\nname: a\ndescription: x\n---\ny".into() };
+        let added = add(&own, &other).unwrap();
+        assert!(added != id && !get(&added).mine && get(&id).text == d.text, "one from outside never replaces it");
+        remove(&own, &added).unwrap();
+        assert_eq!(save(&own, &d).unwrap(), format!("{id}-2"), "the first one stays");
+        d.id = Some(id.clone());
+        d.about = "Five lines".into();
+        d.access = "read change".into();
+        assert_eq!(save(&own, &d).unwrap(), id);
+        assert!(get(&id).about == "Five lines" && get(&id).access.change && !get(&id).access.commands);
+        assert!(save(&own, &Draft { id: Some("../x".into()), ..d.clone() }).is_err() && save(&own, &Draft { text: " ".into(), id: None, ..d.clone() }).is_err());
+        let urdu = save(&own, &Draft { name: "خط لکھیں".into(), id: None, ..d }).unwrap();
+        assert!(is_own(&urdu) && get(&urdu).title == "خط لکھیں");
+
+        let plain = t.path().join("tidy-notes.md");
+        std::fs::write(&plain, "Make notes tidy.").unwrap();
+        let got = from_file(&plain).unwrap();
+        assert_eq!((got.name.as_str(), got.text.as_str()), ("tidy notes", "Make notes tidy."));
+        assert_eq!(from_file(&own.join(&id).join("SKILL.md")).unwrap().icon, 77);
+        assert!(from_file(&t.path().join("photo.png")).is_err());
     }
 
     #[test]

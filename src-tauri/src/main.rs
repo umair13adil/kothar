@@ -690,6 +690,18 @@ fn add_skill(app: tauri::AppHandle, state: State<App>) -> Reply<String> {
     skills::add(&places(&app).map_err(text)?.skills, &found).map_err(text)
 }
 
+/// Fills in the form for a skill of the user's from a Markdown file.
+#[tauri::command(async)]
+fn read_skill_file(path: PathBuf) -> Reply<skills::Draft> {
+    skills::from_file(&path).map_err(text)
+}
+
+/// Keeps a skill the user wrote. Returns its id.
+#[tauri::command(async)]
+fn save_skill(app: tauri::AppHandle, draft: skills::Draft) -> Reply<String> {
+    skills::save(&places(&app).map_err(text)?.skills, &draft).map_err(text)
+}
+
 #[tauri::command(async)]
 fn remove_skill(app: tauri::AppHandle, id: String) -> Reply<()> {
     skills::remove(&places(&app).map_err(text)?.skills, &id).map_err(text)
@@ -709,7 +721,7 @@ fn main() {
         .manage(App::default())
         .invoke_handler(tauri::generate_handler![
             setup, use_model, open_thread, change_context, set_mode, family, list_threads, read_thread, rename_thread, delete_thread, export_thread, send, answer, stop, undo, get_model, stop_download, add_model, apple_settings,
-            list_skills, look_at_skill, add_skill, remove_skill
+            list_skills, look_at_skill, add_skill, remove_skill, read_skill_file, save_skill
         ])
         .build(tauri::generate_context!())
         .expect("could not start Kothar");

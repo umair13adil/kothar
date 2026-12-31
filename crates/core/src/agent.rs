@@ -375,7 +375,7 @@ impl Agent {
         // What the model is told follows the mode at the start. What it may do
         // is looked up again for each tool.
         let access = if reach.works && mode.access() != Access::default() { by_skills } else { Access::default() };
-        let first = on.iter().any(|s| s.reads && !self.known.lock().unwrap().contains(&s.id));
+        let first = on.iter().any(|s| s.reads && !self.known.lock().unwrap().contains(&s.known_as()));
         let mut brief = skills::brief(on, asked, &mut self.known.lock().unwrap(), self.tools);
         let steps = &self.shared.steps;
         for s in on.iter().filter(|s| brief.iter().any(|b| b.0 == format!("Skill: {}", s.title))) {

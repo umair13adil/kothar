@@ -110,7 +110,7 @@
 </main>
 
 <main id="skills" class="page wide" hidden>
-  <div class="top"><div><h1>Skills</h1><p id="skills-for" class="muted" role="status"></p></div><div class="row"><button id="skill-own" class="soft">Add from a link or folder</button><button id="skills-done" class="coral" hidden></button></div></div>
+  <div class="top"><div><h1>Skills</h1><p id="skills-for" class="muted" role="status"></p></div><div class="row"><button id="skill-new">Create a skill</button><button id="skill-own" class="soft">Add from a link or folder</button><button id="skills-done" class="coral" hidden></button></div></div>
   <div id="skills-problem" role="alert"></div>
   <div class="row" id="find"><input id="skill-search" type="search" placeholder="Search skills" aria-label="Search skills"><div id="groups" class="row" role="group" aria-label="Kind of skill"></div></div>
   <div id="gallery"></div>
@@ -128,6 +128,23 @@
     <div class="row"><button id="skill-look" type="submit">Check the skill</button><button id="skill-folder" type="button" class="tint">Choose a folder</button><button id="skill-close" type="button" class="plain">Cancel</button></div>
   </form>
   <div id="skill-found" aria-live="polite"></div>
+</dialog>
+
+<dialog id="write-dialog" class="card" aria-labelledby="write-title">
+  <form id="write-form">
+    <h2 id="write-title">Create a skill</h2>
+    <div class="row" id="write-icon"><span id="write-seal"></span><button id="write-shuffle" type="button" class="tint">Another icon</button></div>
+    <label for="write-name">Name</label>
+    <input id="write-name" type="text" maxlength="60" autocomplete="off" placeholder="Weekly report">
+    <div class="row"><label for="write-text">What should it do?</label><span class="gap"></span><button id="write-file" type="button" class="tint">Use an .md file</button></div>
+    <textarea id="write-text" rows="8" placeholder="Say it in a few plain steps, like to a new colleague. You can also drop an .md file here."></textarea>
+    <label for="write-about">Short description, if you like</label>
+    <input id="write-about" type="text" maxlength="400" autocomplete="off">
+    <label for="write-access">What may it do?</label>
+    <select id="write-access"><option value="read">Only read files</option><option value="read change">Read and change files</option><option value="read change commands">Read and change files, and run commands</option></select>
+    <p id="write-problem" class="wrong" role="alert"></p>
+    <div class="row"><button type="submit">Save the skill</button><button id="write-close" type="button" class="plain">Cancel</button></div>
+  </form>
 </dialog>
 
 <main id="models" class="page wide" hidden>
