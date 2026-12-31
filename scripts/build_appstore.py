@@ -13,6 +13,8 @@ certificates, name one in KOTHAR_SIGN, such as its SHA-1.
 import os, plistlib, shutil, subprocess, sys
 from pathlib import Path
 
+from fetch_engines import build_apple
+
 ROOT = Path(__file__).resolve().parent.parent
 TAURI = ROOT / "src-tauri"
 STORE = TAURI / "appstore"
@@ -34,6 +36,7 @@ def main() -> None:
     test = "--test" in sys.argv
     if not (STORE / "embedded.provisionprofile").is_file():
         sys.exit("src-tauri/appstore/embedded.provisionprofile is missing")
+    build_apple(ROOT / "apple/kothar-apple.swift", TAURI / "engines/apple")
     run("cargo", "build", "--release", "--target", TARGET, "-p", "kothar-core", "--bin", "kothar-helper")
     (TAURI / "bin").mkdir(exist_ok=True)
     shutil.copy2(ROOT / "target" / TARGET / "release/kothar-helper", TAURI / f"bin/kothar-helper-{TARGET}")
