@@ -673,7 +673,7 @@ impl Agent {
                 // It says that it wrote summary.md, and wrote something else.
                 let words = asked.split(|c: char| c.is_whitespace() || "\"'`,;:()".contains(c)).map(|w| w.trim_end_matches(['.', '?', '!']));
                 let new = words.filter(|w| w.rsplit_once('.').is_some_and(|(a, e)| !a.is_empty() && crate::formats::known(e).is_some()));
-                if let Some(name) = new.last().filter(|n| reach.find(n).is_ok_and(|p| !p.exists())) {
+                if let Some(name) = new.last().filter(|n| !made(n, &changed) && reach.find(n).is_ok_and(|p| !p.exists())) {
                     out.push(crate::code::Gap { says: format!("the user asked for the file {name}, and it is not there"), at: root.join(name) });
                 }
             }
@@ -734,7 +734,7 @@ impl Agent {
         steps.checked(&title, true, "Counts the changes that were made with undo. What a command did is not counted.");
         let open = gaps();
         if !open.is_empty() {
-            let note = format!("This is not complete yet. {}. Ask for it, or use a larger model.", open.iter().map(|g| g.says.as_str()).collect::<Vec<_>>().join(". "));
+            let note = format!("This is not complete yet. {}. Ask for it, or use a larger model.", open.iter().map(|g| to_user(&g.says)).collect::<Vec<_>>().join(". "));
             (self.shared.on_event)(Event::Note { text: note });
         } else if nothing(tool) {
             let note = if files == 0 {
@@ -1219,6 +1219,20 @@ pub(crate) fn with_skills(earlier: &str, brief: &[(String, String)], asked: &str
 }
 
 /// A tool call in a few words.
+/// Whether a file with a name that ends like this was made. Of "Opening
+/// hours.pdf" only "hours.pdf" is seen in a message.
+fn made(end: &str, changed: &[(PathBuf, Option<String>)]) -> bool {
+    let end = format!(" {}", end.to_lowercase());
+    changed.iter().any(|(p, _)| p.file_name().is_some_and(|f| f.to_string_lossy().to_lowercase().ends_with(&end)))
+}
+
+/// What a gap says to the model, for the user.
+fn to_user(says: &str) -> String {
+    let says = says.replace("The user", "You").replace("the user", "you");
+    let mut c = says.chars();
+    c.next().map(|f| f.to_uppercase().chain(c).collect()).unwrap_or_default()
+}
+
 fn title(tool: &str, args: &Value) -> String {
     let get = |name: &str| args[name].as_str().unwrap_or("").to_owned();
     match tool.strip_prefix("kothar__").unwrap_or(tool) {
@@ -1244,6 +1258,13 @@ fn describe(e: &Value) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn finds_a_file_with_spaces_in_its_name() {
+        let changed = [(PathBuf::from("/p/Opening hours.pdf"), None)];
+        assert!(made("hours.pdf", &changed) && !made("ours.pdf", &changed) && !made("menu.pdf", &changed));
+        assert_eq!(to_user("the user asked for the file a.pdf"), "You asked for the file a.pdf");
+    }
 
     #[test]
     fn knows_a_change_that_the_user_did_not_name() {
