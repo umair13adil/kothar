@@ -1,12 +1,14 @@
 # Phase 0: does the plan work?
 
+Yes. Every check passed on a Mac and on Windows, within the limits described below.
+
 Checked on 30 and 31 December 2026 with llama.cpp b13837, goose 1.64.0 and MXC 1.3.0. "Linux" is a development machine with 4 processor cores and no graphics card. "Mac" is an Apple M4 with 24 GB of memory on macOS 26.6.
 
 | Question | Linux | Mac | Windows |
 | --- | --- | --- | --- |
 | Can the app run local models itself? | Yes | Yes | Yes |
 | Can goose be the agent? | Yes | Yes | Yes |
-| Can small models do the work? | Yes, see below | Only a 3B model tried: 7 of 10 | Yes, see below |
+| Can small models do the work? | Yes, see below | Yes, see below | Yes, see below |
 | Does the sandbox hold? | Yes | Yes | Yes, on Windows 11 |
 | Installer under 120 MB | Not built | Yes, 75 MB | Yes, 55 MB |
 | Under 250 MB of memory when idle | Not measured | Yes, 192 MB | Yes, 105 MB |
@@ -23,10 +25,13 @@ One run of each task, every change approved. The target was 8 of 10. The tasks a
 | Model | Passed | Time per task |
 | --- | --- | --- |
 | Gemma 4 12B, Q4_K_M | 10 of 10 | 29 to 102 seconds, Linux |
+| Gemma 4 12B, Q4_K_M | 10 of 10 | 6 to 42 seconds, Mac |
 | Gemma 4 12B, Q4_K_M | 10 of 10 | 37 to 129 seconds, Windows without a graphics card |
 | Qwen3.5-9B, Q4_K_M | 10 of 10 | 22 to 60 seconds, Linux |
 | Spark-X2.6 4B, Q4_K_M | 10 of 10 | 9 to 46 seconds, Linux |
 | Granite 4.2 3B, Q4_K_M | 7 of 10 | 4 to 21 seconds, Mac |
+
+On the Mac, the model server used up to 9 GB of memory with Gemma 4 12B. The model runs on 24 GB, but memory was tight with other apps open.
 
 The 3B model is there to test the parts quickly and is not one Kothar will offer. Its failures are still worth knowing. Asked to rename a file, it replaced the file's text with the new name and said it had renamed it. Asked to sort a list, it lost a name from the original, saved the sorted list as a new file, and did not mention the damage. Both changes had been approved, because the test approves everything. So the approval card must show exactly what changes, and what a model says it did cannot be trusted.
 
