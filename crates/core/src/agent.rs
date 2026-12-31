@@ -177,6 +177,9 @@ fn write_goose_settings(home: &Path, prompt: &str) -> Result<()> {
 impl Agent {
     pub fn start(cfg: &AgentConfig, on_event: impl Fn(Event) + Send + Sync + 'static) -> Result<Self> {
         let root = crate::tools::canonical_root(&cfg.folder)?;
+        if cfg.tools {
+            crate::project::read_ahead(&root);
+        }
         let prompt = if cfg.tools { project_prompt(&root) } else { CHAT_PROMPT.into() };
         write_goose_settings(&cfg.home, &prompt)?;
         let approvals = Approvals::fresh(cfg.home.join("approvals"))?;

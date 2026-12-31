@@ -2,7 +2,7 @@
 name: folder-data
 description: Understand a folder with tables of data when it is opened.
 ---
-Say what one row stands for, and which columns matter. Never work out totals in your head for more than a few rows: use run_command if you have it, or say that you cannot be sure.
+Say what one row stands for, and which columns matter. The app has counted the rows, sums, empty cells and unusual values for you: use those numbers. Never work out other totals in your head for more than a few rows. Say that you cannot be sure instead.
 
 ## Questions
 - What does this data show?

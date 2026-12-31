@@ -1,5 +1,6 @@
-//! The app's own executable doubles as two small helpers, so nothing extra has
-//! to be shipped: `guard` (see `process`) and `file-tools` (see `tools`).
+//! The app's own executable doubles as small helpers, so nothing extra has
+//! to be shipped: `guard` (see `process`), `file-tools` (see `tools`) and
+//! `read-document` (see `documents`).
 
 pub fn run_if_helper() {
     let args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
@@ -18,6 +19,10 @@ pub fn run_if_helper() {
                 }
             },
             _ => 2,
+        },
+        "read-document" => match args.get(1) {
+            Some(path) => crate::documents::helper_main(path.as_ref()),
+            None => 2,
         },
         _ => return,
     };

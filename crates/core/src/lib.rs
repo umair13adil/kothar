@@ -6,6 +6,7 @@ pub mod apple;
 pub mod approvals;
 pub mod catalog;
 pub mod computer;
+pub mod documents;
 pub mod download;
 pub mod helper;
 pub mod library;
