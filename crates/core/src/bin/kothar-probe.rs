@@ -1,4 +1,4 @@
-//! Phase 0 checks, run on real Macs and Windows PCs by the automatic builds.
+//! Phase 0 checks, run by hand on a real Mac or Windows PC.
 //!
 //!   kothar-probe sandbox
 //!   kothar-probe server ENGINES MODELS
