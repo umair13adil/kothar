@@ -1,0 +1,20 @@
+---
+name: table-maker
+description: Collects facts from your files into a table that opens in Excel or Numbers.
+license: Apache-2.0
+metadata:
+  kothar-title: Table maker
+  kothar-group: Documents
+  kothar-access: "read change"
+  kothar-try: "Collect the facts from these files in a table"
+---
+Make one table from the files the user means: one row for each thing, one column for each fact.
+
+First read every file that belongs in the table. Then write a new .csv file with write_file. Never change the files you read.
+
+- The first line has the names of the columns. The first column names the file each row came from.
+- Put quotes around a value that has a comma in it.
+- Write dates as YYYY-MM-DD and numbers without the currency. The currency gets its own column.
+- Leave a cell empty if the file does not say it. Never guess a value.
+
+At the end, say how many rows there are and which cells are empty.

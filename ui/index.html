@@ -15,6 +15,7 @@
   <button id="to-map" class="soft" aria-pressed="false" hidden>Map</button>
   <button id="download" class="soft" hidden></button>
   <button id="to-threads" class="soft">Threads</button>
+  <button id="to-skills" class="soft">Skills</button>
   <button id="to-models" class="soft">Models</button>
 </header>
 
@@ -46,6 +47,7 @@
     <button id="open-project" class="pick first"><b>Open a project folder</b><span>Ask about the code, or have files changed. Kothar shows you each change and asks first.</span></button>
     <button id="just-chat" class="pick"><b>Just chat</b><span>Ask anything. No files are opened.</span></button>
   </div>
+  <section aria-labelledby="home-skills-what"><p id="home-skills-what" class="muted"></p><div id="home-skills" class="row"></div></section>
   <section id="recent" hidden><h2>Recent projects</h2><div id="folders"></div></section>
   <section id="latest" hidden><h2>Recent threads</h2><div id="last-threads"></div></section>
   <p class="muted">Kothar can't open anything outside the folder you pick.</p>
@@ -61,6 +63,7 @@
   <p id="working" class="muted" role="status" hidden></p>
 </main>
 <form id="composer">
+  <div id="chips" role="group" aria-label="Skills in this thread"></div>
   <textarea id="text" rows="1" aria-label="Message"></textarea>
   <select id="model" aria-label="Model"></select>
   <button id="stop" type="button" class="tint" hidden>Stop</button>
@@ -85,12 +88,34 @@
   <div id="found" aria-live="polite"></div>
 </main>
 
+<main id="skills" class="page wide" hidden>
+  <div class="top"><div><h1>Skills</h1><p id="skills-for" class="muted" role="status"></p></div><div class="row"><button id="skill-own" class="soft">Add from a link or folder</button><button id="skills-done" class="coral" hidden></button></div></div>
+  <div id="skills-problem" role="alert"></div>
+  <div class="row" id="find"><input id="skill-search" type="search" placeholder="Search skills" aria-label="Search skills"><div id="groups" class="row" role="group" aria-label="Kind of skill"></div></div>
+  <div id="gallery"></div>
+  <p id="no-skill" class="muted" hidden>No skill fits that.</p>
+  <p class="muted">The skills in the gallery were written for Kothar. What is struck out is blocked by Kothar, not just by the model. Kothar asks you before each change and each command.</p>
+</main>
+
+<dialog id="skill-dialog" class="card" aria-labelledby="skill-dialog-title">
+  <form id="skill-form">
+    <h2 id="skill-dialog-title">Add a skill nobody has reviewed</h2>
+    <p>Add it only if you trust the person who made it. Kothar shows you what it says before you add it.</p>
+    <label for="skill-from">Link to its folder on GitHub, or a folder on this computer</label>
+    <input id="skill-from" type="text" placeholder="https://github.com/…" autocomplete="off" spellcheck="false">
+    <div class="tile">A skill can tell the model to do something you don't want. Kothar still asks you before each change and each command.</div>
+    <div class="row"><button id="skill-look" type="submit">Check the skill</button><button id="skill-folder" type="button" class="tint">Choose a folder</button><button id="skill-close" type="button" class="plain">Cancel</button></div>
+  </form>
+  <div id="skill-found" aria-live="polite"></div>
+</dialog>
+
 <main id="models" class="page wide" hidden>
   <div class="top"><div><h1>Models</h1><p class="muted">Switch whenever you like, even in the middle of a thread.</p></div><button id="add-file" class="soft">Add a model file</button></div>
   <div id="models-problem" role="alert"></div>
   <div id="cards"></div>
   <section id="list" class="card" aria-label="All models"></section>
 </main>
+<script src="skills.js"></script>
 <script src="main.js"></script>
 </body>
 </html>

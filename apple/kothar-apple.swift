@@ -58,7 +58,7 @@ final class Chat {
         if !stopped { say(message) }
     }
 
-    func answer(_ prompt: String) async {
+    func answer(_ prompt: String, asked: String) async {
         defer { answering = false }
         do {
             try await stream(prompt)
@@ -67,6 +67,7 @@ final class Chat {
         } catch {
             show(["error": Self.explain(error)])
         }
+        if let (_, reply) = last { last = (asked, reply) } // Without the skills.
         show(["done": true])
     }
 
@@ -132,9 +133,10 @@ struct Main {
                 if message["cancel"] != nil {
                     chat.stop()
                 } else if let prompt = message["prompt"] as? String {
+                    let asked = message["asked"] as? String ?? prompt
                     await running?.value
                     chat.begin() // Here, so that a stop right after it counts.
-                    running = Task { @MainActor in await chat.answer(prompt) }
+                    running = Task { @MainActor in await chat.answer(prompt, asked: asked) }
                 }
             }
         } catch {}

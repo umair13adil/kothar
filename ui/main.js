@@ -41,21 +41,24 @@ const nameOf = (id) => (id === APPLE ? "Apple Intelligence" : (local(id) ?? offe
 /* Pages */
 
 function show(page) {
-  for (const id of ["welcome", "home", "threads", "models"]) $(id).hidden = id !== page;
+  for (const id of ["welcome", "home", "threads", "skills", "models"]) $(id).hidden = id !== page;
   $("desk").hidden = page !== "thread";
   $("to-map").hidden = page !== "thread";
   $("bar").hidden = page === "welcome";
   $("to-chat").hidden = $("new").hidden = !thread;
-  for (const [id, p] of [["to-chat", "thread"], ["to-threads", "threads"], ["to-models", "models"]]) {
+  for (const [id, p] of [["to-chat", "thread"], ["to-threads", "threads"], ["to-skills", "skills"], ["to-models", "models"]]) {
     if (p === page) $(id).setAttribute("aria-current", "page");
     else $(id).removeAttribute("aria-current");
   }
-  if (page === "thread") $("text").focus();
+  if (page === "thread") {
+    $("text").focus();
+    if (opened && !$("send").disabled) skillIdeas();
+  }
   if (page === "home") drawLatest();
   if (page === "threads") drawThreads();
 }
 
-const pages = { welcome: "welcome-problem", home: "home-problem", models: "models-problem", threads: "threads-problem" };
+const pages = { welcome: "welcome-problem", home: "home-problem", models: "models-problem", skills: "skills-problem", threads: "threads-problem" };
 
 function problem(e) {
   const card = el("div", "card ask");
@@ -492,6 +495,11 @@ async function openThread(folder, keep = false, saved = null) {
     mapClear();
     chat.replaceChildren();
     opened = null;
+    // A saved thread has its own. A new one takes those chosen for it.
+    on = saved ? [...saved.skills] : later;
+    if (!saved) later = [];
+    forNext = false;
+    drawChips();
   }
   if (saved) drawSaved(saved);
   $("title").textContent = $("to-chat").textContent = folder ? leaf(folder) : "Chat";
@@ -523,7 +531,10 @@ async function openThread(folder, keep = false, saved = null) {
   if (got.undo) offerUndo();
   const fresh = folder && got.tools && got.questions.length && !chat.querySelector(".user");
   if (fresh) getting = introduce(mine, got.questions);
-  else busy(false);
+  else {
+    busy(false);
+    skillIdeas();
+  }
   look().catch(() => {}); // For the list of recent folders.
 }
 
@@ -546,23 +557,29 @@ async function introduce(mine, questions) {
   busy(true, `Getting to know ${leaf(thread.folder)}`);
   $("send").hidden = $("send").disabled = false;
   try {
-    await invoke("send", {});
+    await invoke("send", { skills: [] });
   } catch {
     // Only a welcome. The user can ask all the same.
   }
   getting = null;
   if (mine !== turn) return;
-  ideas(questions);
+  if (!on.length) for (const t of questions) idea(t);
+  skillIdeas();
   busy(false);
 }
 
-/** Something to start with in a new project thread. */
-function ideas(questions) {
-  const row = add(el("div", "row"));
-  row.id = "ideas";
-  for (const t of questions) {
-    row.append(button(t, "soft", () => { $("text").value = t; $("composer").requestSubmit(); }));
-  }
+/** Something to say, as a button. One that ends in ":" waits for more words. */
+function idea(text, skill) {
+  const row = $("ideas") ?? add(Object.assign(el("div", "row"), { id: "ideas" }));
+  const b = button(text.endsWith(":") ? text.replace(/:$/, "…") : text, "soft", () => {
+    $("text").value = text.endsWith(":") ? `${text} ` : text;
+    if (!text.endsWith(":")) return $("composer").requestSubmit();
+    $("text").oninput();
+    $("text").focus();
+  });
+  if (skill) b.dataset.skill = skill;
+  row.append(b);
+  down();
 }
 
 $("open-project").onclick = async () => {
@@ -574,6 +591,7 @@ $("to-home").onclick = $("new").onclick = () => show("home");
 $("to-chat").onclick = () => show("thread");
 $("to-models").onclick = () => show("models");
 $("to-threads").onclick = () => show("threads");
+startSkills();
 
 function add(node) {
   chat.append(node);
@@ -912,6 +930,7 @@ $("composer").onsubmit = async (ev) => {
   $("text").value = "";
   $("text").oninput();
   $("ideas")?.remove();
+  untried.clear();
   add(el("div", "bubble user", text));
   bubble = null;
   busy(true);
@@ -923,7 +942,7 @@ $("composer").onsubmit = async (ev) => {
   }
   let files = 0;
   try {
-    files = await invoke("send", { text });
+    files = await invoke("send", { text, skills: on });
   } catch (e) {
     if (mine === turn) problem(e);
   }

@@ -4,7 +4,8 @@
 //! Only Swift programs can use it, so `apple/kothar-apple.swift` does, and
 //! this talks to that program, one JSON message a line.
 
-use crate::agent::{Chat, Event};
+use crate::agent::{with_skills, Chat, Event};
+use crate::skills::{self, Skill};
 use crate::steps::Steps;
 use anyhow::{bail, Context, Result};
 use serde_json::{json, Value};
@@ -103,12 +104,19 @@ impl Apple {
 }
 
 impl Chat for Apple {
-    fn prompt(&self, earlier: &str, text: &str) -> Result<()> {
+    fn prompt(&self, earlier: &str, skills: &[Skill], text: &str) -> Result<()> {
         let ends = self.ends.lock().unwrap();
-        let given: Vec<_> = (!earlier.is_empty()).then(|| ("Earlier in this thread".into(), earlier.into())).into_iter().collect();
+        let mut given: Vec<_> = (!earlier.is_empty()).then(|| ("Earlier in this thread".into(), earlier.into())).into_iter().collect();
+        // Its memory is short, so it is told each time, and long skills are cut.
+        let mut brief = skills::brief(skills, &mut Vec::new(), false);
+        for b in &mut brief {
+            b.1 = b.1.chars().take(4_000).collect();
+        }
+        let prompt = with_skills(earlier, &brief, text);
+        given.extend(brief);
         self.steps.message(text, None, &given);
         self.steps.model();
-        let end = self.send(json!({ "prompt": format!("{earlier}{text}") })).map(|_| ends.recv());
+        let end = self.send(json!({ "prompt": prompt, "asked": text })).map(|_| ends.recv());
         if matches!(end, Ok(Ok(Ok(())))) {
             self.steps.model_ended();
         }
@@ -178,11 +186,11 @@ done
             }
         })
         .unwrap();
-        a.prompt("", "hi").unwrap();
+        a.prompt("", &[], "hi").unwrap();
         assert_eq!(*said.lock().unwrap(), "Hello");
-        assert!(a.prompt("", "bad").is_err());
-        a.prompt("", "hi").unwrap();
+        assert!(a.prompt("", &[], "bad").is_err());
+        a.prompt("", &[], "hi").unwrap();
         a.close();
-        assert!(a.prompt("", "hi").is_err());
+        assert!(a.prompt("", &[], "hi").is_err());
     }
 }

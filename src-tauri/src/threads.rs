@@ -15,6 +15,8 @@ pub struct Thread {
     pub folder: Option<PathBuf>,
     /// The model used last.
     pub model: String,
+    /// The skills that are on, by id.
+    pub skills: Vec<String>,
     /// Seconds since 1970.
     pub updated: u64,
     pub turns: Vec<Turn>,

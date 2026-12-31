@@ -5,6 +5,7 @@
 use crate::approvals::Approvals;
 use crate::policy::{decide, Decision, Proposal};
 use crate::process::hide_console;
+use crate::skills::{self, Access, Skill};
 use crate::source::Endpoint;
 use crate::steps::{Step, Steps};
 use crate::undo::Undo;
@@ -22,8 +23,9 @@ use std::time::Duration;
 /// Something the user can talk to: the agent, or Apple Intelligence.
 pub trait Chat: Send + Sync {
     /// Sends one message and waits until the answer is complete. `earlier` is
-    /// what was said before, if this model has not seen it.
-    fn prompt(&self, earlier: &str, text: &str) -> Result<()>;
+    /// what was said before, if this model has not seen it. `skills` are the
+    /// ones that are on for this message.
+    fn prompt(&self, earlier: &str, skills: &[Skill], text: &str) -> Result<()>;
     fn cancel(&self) -> Result<()>;
     /// Stops it, also while it is working. Safe to call twice.
     fn close(&self);
@@ -82,6 +84,8 @@ struct Turn {
     said: String,
     /// A change or command was put to the user, or the user stopped it.
     acted: bool,
+    /// Something the skills may not do was tried, and the user knows.
+    refused: bool,
     /// Changes that did not fit the file, to notice a model that goes in circles.
     failed: Vec<Value>,
 }
@@ -108,6 +112,8 @@ struct Shared {
     /// Tool call id to tool name. The question itself has only a title.
     names: Mutex<HashMap<String, String>>,
     undo: Arc<Mutex<Undo>>,
+    /// What the skills that are on may do.
+    access: Mutex<Access>,
     on_event: Arc<dyn Fn(Event) + Send + Sync>,
     steps: Steps,
 }
@@ -117,6 +123,8 @@ pub struct Agent {
     child: Mutex<Child>,
     next: AtomicU64,
     session: String,
+    /// Skills this model was told about, by id.
+    known: Mutex<Vec<String>>,
     /// It works in a folder, and does not only chat.
     tools: bool,
     home: PathBuf,
@@ -254,6 +262,7 @@ impl Agent {
             names: Default::default(),
             undo: cfg.undo.clone(),
             turn: Default::default(),
+            access: Mutex::new(Access::ALL),
             on_event,
             steps,
         });
@@ -268,7 +277,7 @@ impl Agent {
             reader.replies.lock().unwrap().clear();
         });
 
-        let mut agent = Self { shared, child: Mutex::new(child), next: AtomicU64::new(1), session: String::new(), tools: cfg.tools, home: cfg.home.clone() };
+        let mut agent = Self { shared, child: Mutex::new(child), next: AtomicU64::new(1), session: String::new(), known: Default::default(), tools: cfg.tools, home: cfg.home.clone() };
         let short = Some(Duration::from_secs(60));
         agent.request(
             "initialize",
@@ -298,17 +307,21 @@ impl Agent {
         Ok(())
     }
 
-    fn work(&self, earlier: &str, asked: &str) -> Result<()> {
-        let mut text = format!("{earlier}{asked}");
+    fn work(&self, earlier: &str, on: &[Skill], asked: &str) -> Result<()> {
+        let access = skills::access(on);
+        *self.shared.access.lock().unwrap() = access;
+        let brief = skills::brief(on, &mut self.known.lock().unwrap(), self.tools);
+        let mut text = with_skills(earlier, &brief, asked);
         let steps = &self.shared.steps;
         let mut unread = None;
         let mut given: Vec<_> = (!earlier.is_empty()).then(|| ("Earlier in this thread".into(), earlier.into())).into_iter().collect();
+        given.extend(brief);
         if !self.tools {
             steps.message(asked, None, &given);
         } else {
             let places = crate::project::related(&self.shared.root, asked);
             unread = crate::project::unread_note(&places);
-            let change = crate::project::asks_for_a_change(asked);
+            let change = access.change && crate::project::asks_for_a_change(asked);
             given.extend(crate::project::parts(&places));
             if asked == crate::project::INTRODUCE {
                 steps.message("Kothar gets to know the folder", None, &given);
@@ -334,7 +347,7 @@ impl Agent {
         self.turn(&text)?;
         // Small models at times say that they changed a file and did not.
         let said = self.shared.turn.lock().unwrap().claims_a_change();
-        if !self.tools || !crate::project::asks_for_a_change(asked) {
+        if !self.tools || !access.change || !crate::project::asks_for_a_change(asked) {
             steps.model_ended();
             let stopped = self.shared.turn.lock().unwrap().acted;
             if let (Some(note), false) = (unread, stopped) {
@@ -380,9 +393,9 @@ impl Agent {
 }
 
 impl Chat for Agent {
-    fn prompt(&self, earlier: &str, asked: &str) -> Result<()> {
+    fn prompt(&self, earlier: &str, skills: &[Skill], asked: &str) -> Result<()> {
         self.shared.undo.lock().unwrap().clear();
-        let result = self.work(earlier, asked);
+        let result = self.work(earlier, skills, asked);
         self.shared.steps.end();
         self.shared.undo.lock().unwrap().turn_ended()?;
         result
@@ -542,7 +555,8 @@ impl Shared {
         // Tools that are not Kothar's become "", which is refused.
         let tool = full.strip_prefix("kothar__").unwrap_or("");
         (self.on_event)(Event::Tool { name: full.clone(), args: args.clone() });
-        let allow = match decide(&self.root, tool, &args) {
+        let access = *self.access.lock().unwrap();
+        let allow = match decide(&self.root, access, tool, &args) {
             Decision::Allow => {
                 // A change that comes here without a question does not fit the
                 // file. The tool tells the model, but not without end.
@@ -558,6 +572,15 @@ impl Shared {
                 true
             }
             Decision::Refuse => false,
+            Decision::NotWithSkills => {
+                let first = !std::mem::replace(&mut self.turn.lock().unwrap().refused, true);
+                if first {
+                    let what = if tool == "run_command" { "run a command" } else { "change a file" };
+                    let note = format!("Kothar did not let the model {what}, because no skill that is on may do that. To allow it, turn the skills off and ask again.");
+                    (self.on_event)(Event::Note { text: note });
+                }
+                false
+            }
             Decision::Ask(proposal) => {
                 self.turn.lock().unwrap().acted = true;
                 static NEXT: AtomicU64 = AtomicU64::new(1);
@@ -573,6 +596,16 @@ impl Shared {
         };
         let _ = self.permission(id, allow);
     }
+}
+
+/// The message as the model gets it. The user's words come last, because small
+/// models follow best what they read last.
+pub(crate) fn with_skills(earlier: &str, brief: &[(String, String)], asked: &str) -> String {
+    if brief.is_empty() {
+        return format!("{earlier}{asked}");
+    }
+    let brief: Vec<&str> = brief.iter().map(|b| b.1.as_str()).collect();
+    format!("(Added by the app)\n{}\n(End of what the app added)\n\n{earlier}{asked}", brief.join("\n"))
 }
 
 /// A tool call in a few words.

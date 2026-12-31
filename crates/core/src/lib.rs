@@ -15,6 +15,7 @@ pub mod policy;
 pub mod project;
 pub mod process;
 pub mod sandbox;
+pub mod skills;
 pub mod source;
 pub mod steps;
 pub mod tools;

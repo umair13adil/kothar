@@ -12,6 +12,7 @@ use kothar_core::library::{self, Local};
 use kothar_core::llama::{Llama, LlamaConfig};
 use kothar_core::project;
 use kothar_core::policy::Proposal;
+use kothar_core::skills::{self, Skill};
 use kothar_core::source::ModelSource;
 use kothar_core::undo::{Restored, Undo};
 use settings::Settings;
@@ -34,6 +35,8 @@ struct App {
     talk: Mutex<Talk>,
     /// Set to true to stop the download that is running.
     download: Mutex<Option<Arc<AtomicBool>>>,
+    /// The skill the user looks at, so that exactly this one is added.
+    found: Mutex<Option<skills::Found>>,
     /// Held while the model or thread changes, so that changes come one by one.
     changing: Mutex<()>,
 }
@@ -71,6 +74,8 @@ struct Places {
     data: PathBuf,
     models: PathBuf,
     threads: PathBuf,
+    /// The user's own skills.
+    skills: PathBuf,
 }
 
 fn places(app: &tauri::AppHandle) -> anyhow::Result<Places> {
@@ -85,6 +90,7 @@ fn places(app: &tauri::AppHandle) -> anyhow::Result<Places> {
         goose: engines.join("goose").join(format!("goose{exe}")),
         apple: engines.join("apple").join("kothar-apple"),
         threads: data.join("threads"),
+        skills: data.join("skills"),
         data,
         models,
     })
@@ -356,11 +362,12 @@ fn recap(turns: &[Turn], limit: usize) -> String {
 }
 
 /// Returns how many files can be put back. Without `text` the model says what
-/// the folder is about.
+/// the folder is about. `skills` are the ones that are on, by id.
 #[tauri::command(async)]
-fn send(app: tauri::AppHandle, state: State<App>, text: Option<String>) -> Reply<usize> {
+fn send(app: tauri::AppHandle, state: State<App>, text: Option<String>, skills: Vec<String>) -> Reply<usize> {
     let p = places(&app).map_err(self::text)?;
     let chat = chat(&state)?;
+    let on = skills::chosen(&p.skills, &skills);
     let small = state.model.lock().unwrap().as_deref() == Some(apple::ID);
     let (earlier, opened, undo) = {
         let mut talk = state.talk.lock().unwrap();
@@ -371,11 +378,14 @@ fn send(app: tauri::AppHandle, state: State<App>, text: Option<String>) -> Reply
         };
         talk.thread.turns.push(Turn { user: text.clone(), ..Default::default() });
         talk.thread.updated = threads::now();
+        if text.is_some() {
+            talk.thread.skills = skills;
+        }
         // Before the answer too, so that a crash does not lose the question.
         talk.thread.save(&p.threads).map_err(self::text)?;
         (earlier, talk.opened, talk.undo.clone())
     };
-    let result = chat.prompt(&earlier, text.as_deref().unwrap_or(project::INTRODUCE)).map_err(self::text);
+    let result = chat.prompt(&earlier, &on, text.as_deref().unwrap_or(project::INTRODUCE)).map_err(self::text);
     {
         let mut talk = state.talk.lock().unwrap();
         // Not if another thread was opened meanwhile. Then it was saved there.
@@ -507,6 +517,33 @@ fn add_model(app: tauri::AppHandle, path: PathBuf) -> Reply<String> {
     Ok(m.name)
 }
 
+/// The gallery, with the user's own skills first.
+#[tauri::command(async)]
+fn list_skills(app: tauri::AppHandle) -> Reply<Vec<Skill>> {
+    Ok(skills::all(&places(&app).map_err(text)?.skills))
+}
+
+/// Reads a skill from a folder or a link to GitHub, to show it to the user.
+#[tauri::command(async)]
+fn look_at_skill(state: State<App>, from: String) -> Reply<skills::Found> {
+    state.found.lock().unwrap().take();
+    let found = skills::look(&from).map_err(text)?;
+    *state.found.lock().unwrap() = Some(found.clone());
+    Ok(found)
+}
+
+/// Adds the skill that was shown last. Returns its id.
+#[tauri::command(async)]
+fn add_skill(app: tauri::AppHandle, state: State<App>) -> Reply<String> {
+    let found = state.found.lock().unwrap().take().ok_or("Look at the skill first.")?;
+    skills::add(&places(&app).map_err(text)?.skills, &found).map_err(text)
+}
+
+#[tauri::command(async)]
+fn remove_skill(app: tauri::AppHandle, id: String) -> Reply<()> {
+    skills::remove(&places(&app).map_err(text)?.skills, &id).map_err(text)
+}
+
 /// Opens the page of System Settings where Apple Intelligence is turned on.
 #[tauri::command(async)]
 fn apple_settings() -> Reply<()> {
@@ -520,7 +557,8 @@ fn main() {
         .plugin(tauri_plugin_dialog::init())
         .manage(App::default())
         .invoke_handler(tauri::generate_handler![
-            setup, use_model, open_thread, list_threads, read_thread, rename_thread, delete_thread, export_thread, send, answer, stop, undo, get_model, stop_download, add_model, apple_settings
+            setup, use_model, open_thread, list_threads, read_thread, rename_thread, delete_thread, export_thread, send, answer, stop, undo, get_model, stop_download, add_model, apple_settings,
+            list_skills, look_at_skill, add_skill, remove_skill
         ])
         .build(tauri::generate_context!())
         .expect("could not start Kothar");

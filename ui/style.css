@@ -189,3 +189,39 @@ select { appearance: none; max-width: 210px; text-overflow: ellipsis; }
 .limit { font-weight: 700; text-align: right; }
 .using { font-weight: 700; padding: 0 12px; }
 @media (max-width: 760px) { .line { grid-template-columns: minmax(0, 1fr) 170px; } .line .scale, .line .limit { display: none; } }
+
+/* Skills */
+#find { margin-bottom: 14px; }
+#skill-search { flex: 1 1 220px; min-width: 0; height: 46px; padding: 0 20px; background: var(--surface); color: var(--ink); }
+#skill-search::placeholder, #skill-from::placeholder { color: var(--muted); opacity: 1; }
+#gallery { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(290px, 100%), 1fr)); gap: 14px; margin-bottom: 20px; }
+#gallery .card { padding: 20px; display: flex; flex-direction: column; gap: 10px; }
+#gallery h2 { font-size: 18px; margin-top: 4px; overflow-wrap: anywhere; }
+#gallery .card > p { overflow-wrap: anywhere; }
+#gallery .touches { margin-top: auto; }
+#gallery [aria-pressed="true"] { background: var(--ground); color: var(--ink); }
+#groups [aria-pressed="true"] { background: var(--main); color: var(--on-main); }
+.seal { width: 68px; height: 68px; flex: none; }
+.touches { list-style: none; margin: 0; padding: 0; display: grid; grid-template-columns: repeat(2, max-content); gap: 2px 18px; font-size: 14px; }
+.touches s { color: var(--muted); }
+.unseen { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+#composer { flex-wrap: wrap; }
+#chips { flex: 1 0 100%; display: flex; flex-wrap: wrap; gap: 6px; padding: 2px 4px 0; }
+.chip { display: inline-flex; align-items: center; gap: 8px; height: 36px; padding: 0 14px 0 6px; font-size: 14px; background: var(--ground); color: var(--ink); }
+.chip:last-child { padding-left: 14px; }
+.chip .seal { width: 26px; height: 26px; }
+#home-skills { margin-top: 10px; }
+#home-skills .chip { background: var(--surface); }
+dialog { width: 560px; max-width: calc(100vw - 40px); max-height: calc(100vh - 40px); overflow-y: auto; border: 0; color: var(--ink); }
+dialog::backdrop { background: rgb(15 47 70 / 0.6); }
+#skill-form { display: flex; flex-direction: column; gap: 14px; }
+#skill-form h2 { font-size: 22px; }
+#skill-form label { font-weight: 600; margin-bottom: -8px; }
+#skill-form input { height: 50px; border-radius: 25px; padding: 0 20px; background: var(--ground); }
+#skill-form .tile { background: var(--butter); color: var(--navy); margin: 0; }
+#skill-found > * { margin-top: 18px; }
+.found { display: flex; flex-direction: column; gap: 10px; overflow-wrap: anywhere; }
+.found h3 { margin: 0; font-size: 18px; }
+.found pre { max-height: 220px; margin: 0; padding: 12px 16px; border-radius: 18px; background: var(--ground); }
+.found button { align-self: flex-start; }
+.wrong { font-weight: 600; }

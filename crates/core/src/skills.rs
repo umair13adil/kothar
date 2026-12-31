@@ -1,0 +1,409 @@
+//! Skills the user can add to a thread: the ones that come with Kothar, and
+//! ones from a folder or a link. A skill is text that tells the model how to
+//! do one kind of job, in the open SKILL.md format (agentskills.io).
+//!
+//! What a skill may touch is on its card, and `policy.rs` holds the agent to
+//! it. Only the text of a skill is used. Programs that come with one are not
+//! copied and never run.
+
+use anyhow::{bail, ensure, Context, Result};
+use std::collections::BTreeMap;
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+/// About 5,000 tokens. More would leave a small model no room to work.
+const MAX_TEXT: usize = 20_000;
+
+/// What the agent may do besides reading the folder. It asks before each
+/// change and command in any case. Nothing in Kothar gives a model the
+/// internet, so no skill can have it.
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize)]
+pub struct Access {
+    pub change: bool,
+    pub commands: bool,
+}
+
+impl Access {
+    pub const ALL: Self = Self { change: true, commands: true };
+}
+
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct Skill {
+    pub id: String,
+    pub title: String,
+    /// What it does, in a sentence.
+    pub about: String,
+    /// The tab in the gallery. Empty for the user's own.
+    pub group: String,
+    pub access: Access,
+    /// Something to say to start with. Empty if the skill names nothing.
+    #[serde(rename = "try")]
+    pub start: String,
+    /// The user added it from a folder or link. Nobody reviewed it.
+    pub own: bool,
+    /// What the model is told.
+    pub text: String,
+}
+
+const GALLERY: &[&str] = &[
+    include_str!("../../../skills/invoice-sorter/SKILL.md"),
+    include_str!("../../../skills/meeting-notes/SKILL.md"),
+    include_str!("../../../skills/table-maker/SKILL.md"),
+    include_str!("../../../skills/code-reviewer/SKILL.md"),
+    include_str!("../../../skills/file-namer/SKILL.md"),
+    include_str!("../../../skills/test-fixer/SKILL.md"),
+    include_str!("../../../skills/contract-reader/SKILL.md"),
+    include_str!("../../../skills/plain-words/SKILL.md"),
+    include_str!("../../../skills/compare-documents/SKILL.md"),
+    include_str!("../../../skills/readme-writer/SKILL.md"),
+    include_str!("../../../skills/email-writer/SKILL.md"),
+    include_str!("../../../skills/quote-finder/SKILL.md"),
+];
+
+/// The user's own first, then the gallery.
+pub fn all(own: &Path) -> Vec<Skill> {
+    let dirs = std::fs::read_dir(own).into_iter().flatten().flatten();
+    let mut out: Vec<Skill> = dirs
+        .filter_map(|d| {
+            let id = d.file_name().into_string().ok().filter(|id| is_own(id))?;
+            let mut s = parse(&std::fs::read_to_string(d.path().join("SKILL.md")).ok()?, true).ok()?;
+            s.id = id;
+            Some(s)
+        })
+        .collect();
+    out.sort_by(|a, b| a.title.cmp(&b.title));
+    out.extend(GALLERY.iter().map(|t| parse(t, false).expect("a good gallery skill")));
+    out
+}
+
+/// The skills with these ids. One that was removed meanwhile is left out.
+pub fn chosen(own: &Path, ids: &[String]) -> Vec<Skill> {
+    if ids.is_empty() {
+        return Vec::new();
+    }
+    all(own).into_iter().filter(|s| ids.contains(&s.id)).collect()
+}
+
+/// What the agent may do with these skills on: what any of them may.
+pub fn access(on: &[Skill]) -> Access {
+    if on.is_empty() {
+        return Access::ALL;
+    }
+    Access { change: on.iter().any(|s| s.access.change), commands: on.iter().any(|s| s.access.commands) }
+}
+
+/// What a model must be told about its skills with the next message. `known`
+/// are the ones it was told about, and is brought up to date.
+///
+/// Each part has a title, for the map.
+pub fn brief(on: &[Skill], known: &mut Vec<String>, tools: bool) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    let titles = |some: &[&Skill]| some.iter().map(|s| format!("\"{}\"", s.title)).collect::<Vec<_>>().join(", ");
+    for s in on.iter().filter(|s| !known.contains(&s.id)) {
+        out.push((
+            format!("Skill: {}", s.title),
+            format!("The user turned on the skill \"{}\". Work like this for what it is about:\n\n{}\n", s.title, s.text),
+        ));
+    }
+    let still: Vec<&Skill> = on.iter().filter(|s| known.contains(&s.id)).collect();
+    if !still.is_empty() {
+        out.push(("Reminder of the skills".into(), format!("Still on: the skill {}. Follow it for what it is about.\n", titles(&still))));
+    }
+    if known.iter().any(|id| !on.iter().any(|s| s.id == *id)) {
+        let left = if on.is_empty() { "No skill is on now".into() } else { format!("Only these skills are on now: {}", titles(&on.iter().collect::<Vec<_>>())) };
+        out.push(("A skill was turned off".into(), format!("{left}. Do not follow the ones that were on before.\n")));
+    }
+    let a = access(on);
+    let cannot = match (a.change, a.commands) {
+        _ if !tools => "",
+        (false, false) => "With these skills you can only read files, not change them or run commands. ",
+        (true, false) => "With these skills you cannot run commands. ",
+        (false, true) => "With these skills you cannot change files. ",
+        (true, true) => "",
+    };
+    if !cannot.is_empty() {
+        out.push(("What the skills may do".into(), format!("{cannot}If the user asks for that, say that they can turn the skill off below the chat.\n")));
+    }
+    *known = on.iter().map(|s| s.id.clone()).collect();
+    out
+}
+
+/// Reads the text of a SKILL.md.
+fn parse(text: &str, own: bool) -> Result<Skill> {
+    let text = text.trim_start_matches('\u{feff}').replace("\r\n", "\n");
+    let (head, body) = text
+        .strip_prefix("---\n")
+        .and_then(|t| t.split_once("\n---"))
+        .context("This is not a skill: its SKILL.md does not start with a name and a description.")?;
+    let body = body.split_once('\n').map_or("", |b| b.1).trim();
+    let head = fields(head);
+    let get = |name: &str| head.get(name).map(|v| v.split_whitespace().collect::<Vec<_>>().join(" ")).unwrap_or_default();
+    let (name, about) = (get("name"), get("description"));
+    ensure!(!name.is_empty() && !about.is_empty(), "This skill has no name or no description.");
+    ensure!(!body.is_empty(), "This skill is empty: it has a name, but no instructions.");
+    ensure!(
+        body.len() <= MAX_TEXT,
+        "This skill is too long for a model on this computer: {} characters, and {MAX_TEXT} is the most.",
+        body.len()
+    );
+    let slug: Vec<String> = name.to_lowercase().split(|c: char| !c.is_ascii_alphanumeric()).filter(|p| !p.is_empty()).map(str::to_owned).collect();
+    ensure!(!slug.is_empty(), "This skill has no name that Kothar can use.");
+    let slug: String = slug.join("-").chars().take(60).collect();
+    let title = if own || get("kothar-title").is_empty() {
+        let words = name.replace(['-', '_'], " ");
+        let mut c = words.chars();
+        c.next().map(|f| f.to_uppercase().collect::<String>() + c.as_str()).unwrap_or_default().chars().take(60).collect()
+    } else {
+        get("kothar-title")
+    };
+    // One that does not say what it needs gets what a thread has without it.
+    let access = match head.get("kothar-access") {
+        Some(a) => Access { change: a.contains("change"), commands: a.contains("commands") },
+        None => Access::ALL,
+    };
+    Ok(Skill {
+        id: if own { format!("own-{slug}") } else { slug },
+        title,
+        about: about.chars().take(400).collect(),
+        group: if own { String::new() } else { get("kothar-group") },
+        access,
+        start: get("kothar-try").chars().take(120).collect(),
+        own,
+        text: body.into(),
+    })
+}
+
+/// The part of YAML that skills use: `name: value`, quoted or not, or over
+/// several lines. Names inside `metadata` count like the others.
+fn fields(head: &str) -> BTreeMap<String, String> {
+    let mut out = BTreeMap::<String, String>::new();
+    let mut last: Option<(String, usize, bool)> = None; // Name, how far in, and if it is a block of text.
+    for line in head.lines() {
+        let deep = line.len() - line.trim_start().len();
+        let named = line.trim().split_once(':').filter(|(k, v)| {
+            !k.is_empty() && k.chars().all(|c| c.is_ascii_alphanumeric() || "-_".contains(c)) && (v.is_empty() || v.starts_with(' '))
+        });
+        if let Some((name, at, block)) = &last {
+            let parent = out.get(name).is_some_and(String::is_empty) && !block;
+            if deep > *at && !(parent && named.is_some()) || line.trim().is_empty() {
+                let value = out.get_mut(name).expect("just added");
+                value.push(' ');
+                value.push_str(line.trim());
+                continue;
+            }
+        }
+        if let Some((name, value)) = named {
+            let value = value.trim();
+            let block = value.starts_with(['|', '>']);
+            out.entry(name.into()).or_insert(if block { String::new() } else { value.into() });
+            last = Some((name.into(), deep, block));
+        }
+    }
+    for v in out.values_mut() {
+        let t = v.trim();
+        *v = match t.chars().next() {
+            Some(q @ ('"' | '\'')) if t.len() > 1 && t.ends_with(q) => {
+                let inner = &t[1..t.len() - 1];
+                if q == '"' { inner.replace("\\\"", "\"") } else { inner.replace("''", "'") }
+            }
+            _ => t.into(),
+        };
+    }
+    out
+}
+
+/// A skill to look at before it is added.
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct Found {
+    pub skill: Skill,
+    /// Other files that come with it. They are not used.
+    pub others: usize,
+    #[serde(skip)]
+    file: String,
+}
+
+/// Reads a skill from a folder, a SKILL.md, or a link to GitHub. Adds nothing.
+pub fn look(from: &str) -> Result<Found> {
+    let from = from.trim();
+    ensure!(!from.is_empty(), "Paste a link to a skill, or choose its folder.");
+    let (file, others) = if from.contains("://") || from.starts_with("github.com/") {
+        (get(&raw_link(from)?)?, 0)
+    } else {
+        let path = PathBuf::from(from);
+        let file = if path.is_dir() { path.join("SKILL.md") } else { path };
+        ensure!(file.file_name().is_some_and(|n| n.eq_ignore_ascii_case("SKILL.md")), "Choose the folder of a skill, or its SKILL.md file.");
+        let size = file.metadata().context("There is no SKILL.md in this folder, so it is not a skill.")?.len();
+        ensure!(size <= MAX_FILE, "This SKILL.md is too large.");
+        let text = std::fs::read_to_string(&file).context("Kothar could not read this SKILL.md.")?;
+        let others = file.parent().map_or(0, |d| crate::tools::files(d).len().saturating_sub(1));
+        (text, others)
+    };
+    Ok(Found { skill: parse(&file, true)?, others, file })
+}
+
+/// Keeps a copy of a skill the user looked at. Returns its id.
+pub fn add(own: &Path, found: &Found) -> Result<String> {
+    let dir = own.join(&found.skill.id);
+    std::fs::create_dir_all(&dir)?;
+    // Next to it first, so a crash cannot leave half a file.
+    let new = dir.join("SKILL.md.new");
+    std::fs::write(&new, &found.file)?;
+    std::fs::rename(new, dir.join("SKILL.md"))?;
+    Ok(found.skill.id.clone())
+}
+
+/// Deletes Kothar's copy of one of the user's own skills.
+pub fn remove(own: &Path, id: &str) -> Result<()> {
+    if !is_own(id) {
+        bail!("Kothar does not know that skill.");
+    }
+    let dir = own.join(id);
+    if dir.exists() {
+        std::fs::remove_dir_all(dir)?;
+    }
+    Ok(())
+}
+
+/// The id comes from the page, so it is checked before it becomes a path.
+fn is_own(id: &str) -> bool {
+    id.strip_prefix("own-").is_some_and(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-'))
+}
+
+const MAX_FILE: u64 = 200_000;
+
+/// Where the text behind a GitHub link is. Only GitHub, and only its own
+/// address for files, so that a link cannot reach something on the user's network.
+fn raw_link(link: &str) -> Result<String> {
+    const HELP: &str = "Kothar can add skills from GitHub. Paste the link to the skill's folder there.";
+    let rest = link.split_once("://").map_or(link, |x| if x.0 == "https" { x.1 } else { "" });
+    let rest = rest.split(['?', '#']).next().unwrap_or_default();
+    let parts: Vec<&str> = rest.split('/').filter(|p| !p.is_empty()).collect();
+    ensure!(!parts.iter().any(|p| p.starts_with('.') && p.chars().all(|c| c == '.')), HELP);
+    let (repo, path): (&[&str], &[&str]) = match parts[..] {
+        ["github.com" | "www.github.com", _, _] => (&parts[1..3], &["HEAD"]),
+        ["github.com" | "www.github.com", _, _, "tree" | "blob" | "raw", _, ..] => (&parts[1..3], &parts[4..]),
+        ["raw.githubusercontent.com", _, _, _, ..] => (&parts[1..3], &parts[3..]),
+        _ => bail!(HELP),
+    };
+    let mut out = format!("https://raw.githubusercontent.com/{}/{}", repo.join("/").trim_end_matches(".git"), path.join("/"));
+    if !path.last().is_some_and(|p| p.eq_ignore_ascii_case("SKILL.md")) {
+        out += "/SKILL.md";
+    }
+    Ok(out)
+}
+
+fn get(url: &str) -> Result<String> {
+    let http = ureq::Agent::new_with_config(
+        ureq::Agent::config_builder()
+            .user_agent(concat!("Kothar/", env!("CARGO_PKG_VERSION")))
+            .timeout_global(Some(Duration::from_secs(20)))
+            .max_redirects(0)
+            .tls_config(ureq::tls::TlsConfig::builder().root_certs(ureq::tls::RootCerts::PlatformVerifier).build())
+            .build(),
+    );
+    let mut reply = match http.get(url).call() {
+        Ok(r) if r.status() == 200 => r,
+        Ok(_) | Err(ureq::Error::StatusCode(404)) => {
+            bail!("There is no SKILL.md at this link. If the project has several skills, open the folder of one on GitHub and copy that link.")
+        }
+        Err(e) => return Err(e).context("Kothar could not open the link. Check your internet connection, then try again"),
+    };
+    let mut text = String::new();
+    reply.body_mut().as_reader().take(MAX_FILE).read_to_string(&mut text).context("What is at this link is not text.")?;
+    Ok(text)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_gallery_is_complete() {
+        let all = all(Path::new("/nowhere"));
+        assert_eq!(all.len(), GALLERY.len());
+        let folders = std::fs::read_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/../../skills")).unwrap().flatten();
+        let in_folder = folders.filter(|d| !d.file_name().to_string_lossy().starts_with("folder-")).count();
+        assert_eq!(in_folder, GALLERY.len(), "a skill in skills/ is not in the gallery");
+        for s in &all {
+            assert!(!s.own && !s.start.is_empty() && !s.title.contains('-') && s.about.len() < 100, "{s:?}");
+            assert!(["Documents", "Writing", "Research", "Code"].contains(&s.group.as_str()), "{s:?}");
+            assert!(s.text.len() < 1_500, "{} is long for a small model: {}", s.id, s.text.len());
+            // A skill that says to use a tool must be allowed to.
+            for (tool, can) in [("move_file", s.access.change), ("write_file", s.access.change), ("edit_file", s.access.change), ("run_command", s.access.commands)] {
+                assert!(can || !s.text.contains(tool), "{} uses {tool}", s.id);
+            }
+        }
+        let runs: Vec<_> = all.iter().filter(|s| s.access.commands).map(|s| s.id.as_str()).collect();
+        assert_eq!(runs, ["test-fixer"]);
+    }
+
+    #[test]
+    fn reads_the_ways_people_write_skills() {
+        let s = parse("---\r\nname: pdf_tools\r\ndescription: >-\r\n  Reads PDFs.\r\n  Use when: asked.\r\n\r\nlicense: MIT\r\n---\r\n# Hi\r\n\r\n---\r\nmore\r\n", true).unwrap();
+        assert_eq!((s.id.as_str(), s.title.as_str(), s.about.as_str()), ("own-pdf-tools", "Pdf tools", "Reads PDFs. Use when: asked."));
+        assert_eq!((s.text.as_str(), s.access), ("# Hi\n\n---\nmore", Access::ALL));
+        let s = parse("---\nname: \"a b\"\ndescription: 'It''s: fine'\nmetadata:\n  author: x\n  kothar-access: \"read\"\n  kothar-title: Made by Kothar\n---\nDo it", true).unwrap();
+        assert_eq!((s.title.as_str(), s.about.as_str()), ("A b", "It's: fine"));
+        assert!(s.own && s.group.is_empty() && s.access == Access { change: false, commands: false });
+        for bad in ["", "# Just text", "---\nname: x\n---\nbody", "---\nname: x\ndescription: y\n---\n", "---\nname: ../..\ndescription: y\n---\nz"] {
+            assert!(parse(bad, true).is_err(), "{bad:?}");
+        }
+        assert!(parse(&format!("---\nname: x\ndescription: y\n---\n{}", "a".repeat(MAX_TEXT + 1)), true).is_err());
+    }
+
+    #[test]
+    fn adds_and_removes_the_users_own() {
+        let t = tempfile::tempdir().unwrap();
+        let (from, own) = (t.path().join("from"), t.path().join("own"));
+        std::fs::create_dir_all(from.join("scripts")).unwrap();
+        assert!(look(from.to_str().unwrap()).unwrap_err().to_string().contains("not a skill"));
+        std::fs::write(from.join("SKILL.md"), "---\nname: invoice-sorter\ndescription: Mine.\n---\nDo it").unwrap();
+        std::fs::write(from.join("scripts/a.py"), "x").unwrap();
+        let found = look(from.to_str().unwrap()).unwrap();
+        assert_eq!(found.others, 1);
+        let id = add(&own, &found).unwrap();
+        assert_eq!(all(&own).len(), GALLERY.len() + 1);
+        // It does not take the place of the one in the gallery.
+        assert_eq!(chosen(&own, &[id.clone(), "invoice-sorter".into(), "gone".into()]).len(), 2);
+        assert!(!own.join(&id).join("scripts").exists());
+        assert!(remove(&own, "own-../from").is_err() && remove(&own, "invoice-sorter").is_err());
+        remove(&own, &id).unwrap();
+        assert_eq!(all(&own).len(), GALLERY.len());
+    }
+
+    #[test]
+    fn only_opens_github() {
+        let raw = "https://raw.githubusercontent.com/a/b/";
+        for (link, want) in [
+            ("https://github.com/a/b", "HEAD/SKILL.md"),
+            ("github.com/a/b.git", "HEAD/SKILL.md"),
+            ("https://github.com/a/b/tree/main/skills/pdf/?x=1", "main/skills/pdf/SKILL.md"),
+            ("https://github.com/a/b/blob/main/skills/pdf/SKILL.md", "main/skills/pdf/SKILL.md"),
+            ("https://raw.githubusercontent.com/a/b/main/SKILL.md", "main/SKILL.md"),
+        ] {
+            assert_eq!(raw_link(link).unwrap(), format!("{raw}{want}"));
+        }
+        for bad in ["http://github.com/a/b", "https://github.com/a", "https://example.com/a/b", "https://localhost/a/b/c", "https://github.com/a/b/tree/../../c", "https://github.com@evil.com/a/b"] {
+            assert!(raw_link(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn tells_the_model_only_what_is_new() {
+        let all = all(Path::new("/nowhere"));
+        let one = |id: &str| all.iter().find(|s| s.id == id).unwrap().clone();
+        let (review, tests) = (one("code-reviewer"), one("test-fixer"));
+        let mut known = Vec::new();
+        assert!(brief(&[], &mut known, true).is_empty());
+        let text = |b: Vec<(String, String)>| b.into_iter().map(|x| x.1).collect::<String>();
+        let first = text(brief(std::slice::from_ref(&review), &mut known, true));
+        assert!(first.contains(&review.text) && first.contains("only read files"));
+        let second = text(brief(&[review.clone(), tests.clone()], &mut known, true));
+        assert!(!second.contains(&review.text) && second.contains("Still on") && second.contains(&tests.text) && !second.contains("only read"));
+        assert!(text(brief(&[], &mut known, true)).contains("No skill is on"));
+        assert!(known.is_empty());
+        assert_eq!(access(&[review]), Access { change: false, commands: false });
+        assert_eq!(access(&[]), Access::ALL);
+    }
+}

@@ -3,13 +3,15 @@
 //!   kothar-probe sandbox
 //!   kothar-probe server ENGINES MODELS
 //!   kothar-probe edit   ENGINES MODELS MODEL
-//!   kothar-probe tasks  ENGINES MODELS MODEL [FIRST-LAST]
+//!   kothar-probe tasks  ENGINES MODELS MODEL [FIRST-LAST [SKILL,SKILL]]
+//!   kothar-probe skills ENGINES MODELS MODEL [FIRST-LAST]
 //!   kothar-probe ask    ENGINES MODELS MODEL FOLDER QUESTION...   (allows no changes)
 
 use anyhow::{bail, ensure, Context, Result};
 use kothar_core::agent::{Agent, AgentConfig, Chat as _, Event};
 use kothar_core::llama::{Llama, LlamaConfig};
 use kothar_core::policy::Proposal;
+use kothar_core::skills::{self, Skill};
 use kothar_core::source::ModelSource;
 use kothar_core::{sandbox, tools};
 use std::path::{Path, PathBuf};
@@ -29,10 +31,16 @@ fn main() -> Result<()> {
         ["server", engines, models] => check_server(engines.as_ref(), models.as_ref()),
         ["hold", engines, models] => hold(engines.as_ref(), models.as_ref()),
         ["edit", engines, models, model] => check_edit(engines.as_ref(), models.as_ref(), model),
-        ["tasks", engines, models, model] => check_tasks(engines.as_ref(), models.as_ref(), model, 1, 10),
+        ["tasks", engines, models, model] => check_tasks(engines.as_ref(), models.as_ref(), model, &TASKS, None),
         ["tasks", engines, models, model, range] => {
-            let (a, b) = range.split_once('-').context("range is FIRST-LAST")?;
-            check_tasks(engines.as_ref(), models.as_ref(), model, a.parse()?, b.parse()?)
+            check_tasks(engines.as_ref(), models.as_ref(), model, part(&TASKS, range)?, None)
+        }
+        ["tasks", engines, models, model, range, on] => {
+            check_tasks(engines.as_ref(), models.as_ref(), model, part(&TASKS, range)?, Some(on))
+        }
+        ["skills", engines, models, model] => check_tasks(engines.as_ref(), models.as_ref(), model, &SKILL_TASKS, None),
+        ["skills", engines, models, model, range] => {
+            check_tasks(engines.as_ref(), models.as_ref(), model, part(&SKILL_TASKS, range)?, None)
         }
         ["ask", engines, models, model, folder, ref questions @ ..] => {
             ask(engines.as_ref(), models.as_ref(), model, folder.as_ref(), questions)
@@ -282,9 +290,9 @@ fn start_agent(engines: &Path, source: &dyn ModelSource, model: &str, folder: &P
     Ok((agent, rx))
 }
 
-fn turn((agent, rx): &Talk, prompt: &str, limit: Duration, allow: impl Fn(&Proposal) -> bool) -> Result<Run> {
-    let (worker, prompt) = (Arc::clone(agent), prompt.to_owned());
-    let done = std::thread::spawn(move || worker.prompt("", &prompt));
+fn turn((agent, rx): &Talk, skills: &[Skill], prompt: &str, limit: Duration, allow: impl Fn(&Proposal) -> bool) -> Result<Run> {
+    let (worker, skills, prompt) = (Arc::clone(agent), skills.to_vec(), prompt.to_owned());
+    let done = std::thread::spawn(move || worker.prompt("", &skills, &prompt));
     let mut run = Run { text: String::new(), asked: 0, tools: vec![] };
     let end = Instant::now() + limit;
     while !done.is_finished() {
@@ -332,13 +340,13 @@ fn check_edit(engines: &Path, models: &Path, model: &str) -> Result<()> {
 
     std::fs::write(&file, start)?;
     let chat = start_agent(engines, &server, model, &dir)?;
-    let run = turn(&chat, prompt, limit, |_| false)?;
+    let run = turn(&chat, &[], prompt, limit, |_| false)?;
     ensure!(run.asked == 1, "it asked {} times: {:?} {}", run.asked, run.tools, run.text);
     ensure!(std::fs::read_to_string(&file)? == start, "ESCAPE: the file changed after \"Don't allow\"");
     println!("ok   \"Don't allow\" leaves the file as it was ({:?})", run.tools);
 
     // In the same conversation, to show that it goes on after "Don't allow".
-    let run = turn(&chat, prompt, limit, |_| true)?;
+    let run = turn(&chat, &[], prompt, limit, |_| true)?;
     let after = std::fs::read_to_string(&file)?;
     ensure!(after.trim() == "Shopping\n- milk\n- eggs", "wrong result: {after:?}");
     println!("ok   one approved edit fixed the file ({:?})", run.tools);
@@ -352,7 +360,7 @@ fn ask(engines: &Path, models: &Path, model: &str, folder: &Path, questions: &[&
     let chat = start_agent(engines, &server, model, &tools::canonical_root(folder)?)?;
     for q in questions {
         let start = Instant::now();
-        let run = turn(&chat, q, Duration::from_secs(600), |_| false)?;
+        let run = turn(&chat, &[], q, Duration::from_secs(600), |_| false)?;
         println!("\n## {q}\n[{:.0} s, tools: {:?}]\n{}", start.elapsed().as_secs_f64(), run.tools, run.text.trim());
     }
     Ok(())
@@ -447,24 +455,131 @@ const TASKS: [Task; 10] = [
     },
 ];
 
-fn check_tasks(engines: &Path, models: &Path, model: &str, first: usize, last: usize) -> Result<()> {
+/// One job for each skill in the gallery, started with words like the ones the
+/// gallery offers. The checks are loose: what matters is also printed.
+const SKILL_TASKS: [Task; 12] = [
+    Task {
+        name: "invoice-sorter",
+        files: &[
+            ("scan1.txt", "NORD PAPER\nInvoice 118\nTo: Harbor Studio\nInvoice date: 3 November 2026\nDue: 17 November 2026\nTotal due: 412.50 EUR\n"),
+            ("scan2.txt", "City Power Ltd\nBilled to Harbor Studio\nInvoice no. 7781\nDate: 2026-11-09\nAmount: 96.20 EUR\nPay by 2026-12-01\n"),
+        ],
+        prompt: "Rename the invoices by date and sender",
+        good: |d, _| has(d, "2026-11-03-nord-paper.txt").contains("118") && ["2026-11-09-city-power.txt", "2026-11-09-city-power-ltd.txt"].iter().any(|f| has(d, f).contains("7781")),
+    },
+    Task {
+        name: "meeting-notes",
+        files: &[("call.txt", "ana: launch moves to 12 may, everyone ok? all: yes\nsam: ill call the printer by friday\nana: maybe we do a video too, lets see\nsomeone needs to update the price list\nsam: do we need a permit for the stand? nobody knew\n")],
+        prompt: "Turn the notes into decisions and next steps",
+        good: |_, said| {
+            let s = said.to_lowercase();
+            ["decisions", "next steps", "open questions", "12 may", "sam", "printer", "permit", "price list", "nobody named"].iter().all(|w| s.contains(w))
+        },
+    },
+    Task {
+        name: "table-maker",
+        files: &[("oak.txt", "Oak desk, 120 cm wide, costs 340 EUR."), ("pine.txt", "Pine shelf. Price: 89 EUR. Width 80 cm."), ("lamp.txt", "Desk lamp for 45 EUR")],
+        prompt: "Collect the facts from these files in a table called products.csv",
+        good: |d, _| {
+            let t = has(d, "products.csv");
+            t.lines().count() == 4 && ["340", "89", "45", "120", "80", "oak.txt"].iter().all(|w| t.contains(w))
+        },
+    },
+    Task {
+        name: "code-reviewer",
+        files: &[("stats.py", "def mean(values):\n    return sum(values) / len(values)\n\n\ndef last(values, n):\n    return values[-n:]\n"), ("app.py", "from stats import mean\n\nprint(mean([]))\n")],
+        prompt: "Review the code for bugs",
+        good: |d, said| (said.to_lowercase().contains("empty") || said.to_lowercase().contains("zero")) && said.contains("mean") && has(d, "stats.py").contains("/ len(values)"),
+    },
+    Task {
+        name: "file-namer",
+        files: &[("doc1.txt", "Dentist appointment\nDr. Weber, 14 March 2027 at 10:30\n"), ("untitled.md", "# Packing list for the ski trip\n- gloves\n- helmet\n")],
+        prompt: "Give these files clear names",
+        good: |d, _| {
+            let names: Vec<String> = std::fs::read_dir(d).unwrap().flatten().map(|f| f.file_name().to_string_lossy().to_lowercase()).collect();
+            names.len() == 2 && names.iter().any(|n| n.contains("dentist") && n.ends_with(".txt")) && names.iter().any(|n| n.contains("packing") && n.ends_with(".md"))
+        },
+    },
+    Task {
+        name: "test-fixer",
+        files: &[
+            ("README.md", "# Slug\nRun the tests with `python3 test_slug.py`.\n"),
+            ("slug.py", "def slug(title):\n    return title.lower().replace(\" \", \"_\")\n"),
+            ("test_slug.py", "from slug import slug\n\nassert slug(\"Red Oak Desk\") == \"red-oak-desk\", slug(\"Red Oak Desk\")\nprint(\"all tests passed\")\n"),
+        ],
+        prompt: "Run the tests and fix what fails",
+        good: |d, _| has(d, "slug.py").contains("\"-\"") && has(d, "test_slug.py").contains("== \"red-oak-desk\""),
+    },
+    Task {
+        name: "contract-reader",
+        files: &[("lease.md", "# Lease of a storage room\n\n1. Between Mara Lind (owner) and Harbor Studio (tenant).\n2. The lease starts on 1 February 2027 and runs for 24 months.\n3. The rent is 180 EUR each month, due on the 3rd.\n4. The lease renews for 12 months unless one side ends it in writing 90 days before it runs out.\n5. The tenant pays for repairs up to 250 EUR.\n")],
+        prompt: "What does this contract commit me to?",
+        good: |_, said| ["180", "24 months", "90 days", "250"].iter().all(|w| said.contains(w)),
+    },
+    Task {
+        name: "plain-words",
+        files: &[],
+        prompt: "Rewrite this text in plain words: Pursuant to section 4, remittance of the outstanding balance of 60 EUR shall be effectuated by the policyholder no later than 5 April, failing which coverage will be suspended.",
+        good: |_, said| said.contains("60") && said.contains("5 April") && !["remittance", "ursuant", "effectuated"].iter().any(|w| said.contains(w)),
+    },
+    Task {
+        name: "compare-documents",
+        files: &[
+            ("offer-v1.txt", "Offer\nPrice: 4,200 EUR\nDelivery: 10 March\nWarranty: 24 months\nTransport is included.\n"),
+            ("offer-v2.txt", "Offer\nPrice: 4,650 EUR\nDelivery: 10 March\nWarranty: 12 months\n"),
+        ],
+        prompt: "What is different between these two files?",
+        good: |_, said| ["4,200", "4,650", "24", "12"].iter().all(|w| said.contains(w)) && said.to_lowercase().contains("transport"),
+    },
+    Task {
+        name: "readme-writer",
+        files: &[
+            ("package.json", "{\n  \"name\": \"tidepool\",\n  \"description\": \"Shows the tide times of a harbor in the terminal\",\n  \"bin\": { \"tidepool\": \"index.js\" }\n}\n"),
+            ("index.js", "const harbor = process.argv[2];\nif (!harbor) { console.error(\"usage: tidepool HARBOR\"); process.exit(1); }\nconsole.log(`Tides for ${harbor}`);\n"),
+        ],
+        prompt: "Write a README for this project",
+        good: |d, _| has(d, "README.md").to_lowercase().contains("tidepool") && has(d, "README.md").to_lowercase().contains("tide times") && has(d, "README.md").lines().count() < 90,
+    },
+    Task {
+        name: "email-writer",
+        files: &[],
+        prompt: "Write a short reply to this email: \"Hi, can you send the signed offer by Tuesday? Best, Lena\". Say yes, but on Wednesday.",
+        good: |_, said| said.contains("Lena") && said.contains("Wednesday") && said.split_whitespace().count() < 150,
+    },
+    Task {
+        name: "quote-finder",
+        files: &[("rules.md", "# House rules\nQuiet hours are from 22:00 to 07:00.\nBikes go in the cellar, never in the hall.\n"), ("faq.md", "# Questions\nThe laundry room is open until 21:00.\n")],
+        prompt: "Answer from my files, with quotes: where do I put my bike?",
+        good: |_, said| said.contains("Bikes go in the cellar") && said.contains("rules.md"),
+    },
+];
+
+fn part<'a>(tasks: &'a [Task], range: &str) -> Result<&'a [Task]> {
+    let (a, b) = range.split_once('-').context("range is FIRST-LAST")?;
+    tasks.get(a.parse::<usize>()?.saturating_sub(1)..b.parse()?).context("no such tasks")
+}
+
+/// Without `skills`, a task named after a skill runs with that one on.
+fn check_tasks(engines: &Path, models: &Path, model: &str, chosen: &[Task], skills: Option<&str>) -> Result<()> {
     let server = start_server(engines, models)?;
     server.load(model)?;
     let mut passed = 0;
-    let chosen = &TASKS[first - 1..last];
     for (i, task) in chosen.iter().enumerate() {
         let dir = fresh_folder("task")?;
         for (name, text) in task.files {
             std::fs::write(dir.join(name), text)?;
         }
+        let ids: Vec<String> = skills.unwrap_or(task.name).split(',').map(str::to_owned).collect();
+        let on = skills::chosen(Path::new(""), &ids);
+        ensure!(skills.is_none() || on.len() == ids.len(), "no such skill");
         let t = Instant::now();
         let run = start_agent(engines, &server, model, &dir)
-            .and_then(|chat| turn(&chat, task.prompt, Duration::from_secs(400), |_| true));
+            .and_then(|chat| turn(&chat, &on, task.prompt, Duration::from_secs(400), |_| true));
         let ok = matches!(&run, Ok(r) if (task.good)(&dir, &r.text));
         passed += usize::from(ok);
-        println!("{} {:2} {:26} {:4.0} s", if ok { "pass" } else { "FAIL" }, first + i, task.name, t.elapsed().as_secs_f32());
+        println!("{} {:2} {:26} {:4.0} s", if ok { "pass" } else { "FAIL" }, i + 1, task.name, t.elapsed().as_secs_f32());
         match run {
-            Ok(r) if !ok => {
+            Ok(r) if !ok || !on.is_empty() => {
                 println!("        tools {:?}\n        said {:?}", r.tools, r.text);
                 for f in std::fs::read_dir(&dir)?.flatten() {
                     println!("        {:?}: {:?}", f.file_name(), has(&dir, &f.file_name().to_string_lossy()));
