@@ -112,8 +112,10 @@ fn setup(app: tauri::AppHandle, state: State<App>) -> Reply<Setup> {
     let p = places(&app).map_err(text)?;
     let s = Settings::read(&p.data);
     let computer = computer::detect();
-    let local = library::scan(&p.models, &s.files);
-    let apple = apple::state(&p.apple);
+    let (local, apple) = std::thread::scope(|t| {
+        let apple = t.spawn(|| apple::state(&p.apple));
+        (library::scan(&p.models, &s.files), apple.join().unwrap_or(apple::State::Unsupported))
+    });
     let (best, smaller) = catalog::best(computer.memory_gb);
     let used = s.model.clone().filter(|id| {
         local.iter().any(|m| m.id == *id) || (id == apple::ID && apple == apple::State::Ready)

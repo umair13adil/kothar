@@ -615,7 +615,13 @@ function offerUndo() {
 
 /* Start */
 
-look().then(() => {
+// The first look can take a moment, and the window must not stay empty.
+const slow = setTimeout(() => {
+  $("about").textContent = "Looking at what this computer has…";
+  $("start").hidden = $("see-all").hidden = true;
+  show("welcome");
+}, 250);
+look().finally(() => { clearTimeout(slow); $("see-all").hidden = false; }).then(() => {
   if (setup.first || !setup.start) return show("welcome");
   useModel(setup.start);
   show("home");

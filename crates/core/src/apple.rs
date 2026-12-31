@@ -12,6 +12,7 @@ use std::path::Path;
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::mpsc::{channel, Receiver};
 use std::sync::Mutex;
+use std::time::Duration;
 
 /// Not a file name a model could have.
 pub const ID: &str = "apple-intelligence";
@@ -31,8 +32,14 @@ pub fn state(program: &Path) -> State {
     if !program.exists() {
         return State::Unsupported; // Not a Mac.
     }
-    let out = Command::new(program).arg("check").stdin(Stdio::null()).stderr(Stdio::null()).output();
-    let said = out.ok().and_then(|o| serde_json::from_slice::<Value>(&o.stdout).ok()).unwrap_or_default();
+    // macOS can hold a program back while it asks the user something. The app
+    // must not wait for that, so after a while it counts as not ready yet.
+    let (tx, rx) = channel();
+    let mut check = Command::new(program);
+    check.arg("check").stdin(Stdio::null()).stderr(Stdio::null());
+    std::thread::spawn(move || tx.send(check.output().ok()));
+    let Ok(out) = rx.recv_timeout(Duration::from_secs(8)) else { return State::Preparing };
+    let said = out.and_then(|o| serde_json::from_slice::<Value>(&o.stdout).ok()).unwrap_or_default();
     match said["state"].as_str() {
         Some("ready") => State::Ready,
         Some("off") => State::Off,
@@ -110,7 +117,7 @@ impl Chat for Apple {
             if !matches!(child.try_wait(), Ok(None)) {
                 return;
             }
-            std::thread::sleep(std::time::Duration::from_millis(50));
+            std::thread::sleep(Duration::from_millis(50));
         }
         let _ = child.kill();
         let _ = child.wait();

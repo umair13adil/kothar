@@ -162,7 +162,7 @@ pub fn describe(path: &Path, name: Option<String>, from: &'static str) -> Option
     }
     let info = read_header(path).ok().flatten()?;
     let stem = path.file_stem()?.to_str()?;
-    let name = name.or(info.name).filter(|n| !n.trim().is_empty() && n.len() < 60).unwrap_or_else(|| stem.into());
+    let name = name.or(info.name.map(|n| short(&n))).filter(|n| !n.trim().is_empty() && n.len() < 60).unwrap_or_else(|| stem.into());
     let id: String = (if from == "Ollama" { name.as_str() } else { stem })
         .chars()
         .map(|c| if c.is_ascii_alphanumeric() || ".-_".contains(c) { c } else { '-' })
@@ -176,6 +176,14 @@ pub fn describe(path: &Path, name: Option<String>, from: &'static str) -> Option
         tools: info.tools,
         from,
     })
+}
+
+/// "Qwen3 4B Instruct Awq" is just "Qwen3 4B": how it was packed says nothing
+/// to the user.
+fn short(name: &str) -> String {
+    let extra = ["instruct", "it", "awq", "gptq", "gguf"];
+    let words = name.split_whitespace().filter(|w| !extra.contains(&w.to_lowercase().as_str()));
+    words.collect::<Vec<_>>().join(" ")
 }
 
 /// For `name-00001-of-00003.gguf`: if it is the first part, and all the parts.
@@ -296,7 +304,7 @@ mod tests {
     fn finds_chat_models_only() {
         let t = tempfile::tempdir().unwrap();
         let put = |name: &str, b: Vec<u8>| std::fs::write(t.path().join(name), b).unwrap();
-        put("agent.gguf", gguf(&[("general.name", "Agent 4B"), ("tokenizer.chat_template", "{% if tools %}")]));
+        put("agent.gguf", gguf(&[("general.name", "Agent 4B Instruct Awq"), ("tokenizer.chat_template", "{% if tools %}")]));
         put("chatty.gguf", gguf(&[("tokenizer.chat_template", "{{ messages }}")]));
         put("story.gguf", gguf(&[("general.name", "Story")]));
         put("mmproj-agent.gguf", gguf(&[("tokenizer.chat_template", "x")]));

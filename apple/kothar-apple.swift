@@ -11,7 +11,8 @@ import Foundation
 import FoundationModels
 
 let instructions = """
-    You are Kothar, a friendly assistant in an app on the user's own computer. \
+    You are a friendly assistant in an app named Kothar, on the user's own \
+    computer. Kothar is not the user's name. \
     Answer the question directly and briefly. You cannot open files, run \
     programs or go online. If the user needs that, say that another model in \
     Kothar can do it.
@@ -36,29 +37,47 @@ func state() -> String {
 final class Chat {
     var session = LanguageModelSession(instructions: instructions)
     var last: (String, String)?
+    private var answering = false
+    private var stopped = false
+
+    func begin() {
+        answering = true
+        stopped = false
+    }
+
+    /// Cancelling Apple's stream makes a later answer crash (macOS 26.6). So
+    /// it finishes unseen instead, and the next question waits for that.
+    func stop() {
+        guard answering, !stopped else { return }
+        stopped = true
+        say(["done": true])
+    }
+
+    /// Nothing more is shown once the user stopped the answer.
+    private func show(_ message: [String: Any]) {
+        if !stopped { say(message) }
+    }
 
     func answer(_ prompt: String) async {
+        defer { answering = false }
         do {
             try await stream(prompt)
-        } catch is CancellationError {
-            // Stopped by the user.
         } catch LanguageModelSession.GenerationError.exceededContextWindowSize(_) {
             await startOver(prompt)
         } catch {
-            say(["error": Self.explain(error)])
+            show(["error": Self.explain(error)])
         }
-        say(["done": true])
+        show(["done": true])
     }
 
     private func stream(_ prompt: String) async throws {
         var shown = ""
         for try await part in session.streamResponse(to: prompt) {
-            try Task.checkCancellation()
             let text = part.content
             if text.hasPrefix(shown) {
-                say(["text": String(text.unicodeScalars.dropFirst(shown.unicodeScalars.count))])
+                show(["text": String(text.unicodeScalars.dropFirst(shown.unicodeScalars.count))])
             } else {
-                say(["replace": text])
+                show(["replace": text])
             }
             shown = text
         }
@@ -68,17 +87,16 @@ final class Chat {
     /// The conversation is too long for this model. Keep only the last exchange.
     private func startOver(_ prompt: String) async {
         session = LanguageModelSession(instructions: instructions)
-        say(["note": "This chat got too long for Apple Intelligence, so it no longer sees the oldest messages."])
+        show(["note": "This chat got too long for Apple Intelligence, so it no longer sees the oldest messages."])
         var short = prompt
         if let (question, reply) = last {
             short = "Earlier the user asked: \(question.prefix(600))\nYou answered: \(reply.prefix(1200))\n\nNow the user says: \(prompt)"
         }
         do {
             try await stream(short)
-        } catch is CancellationError {
         } catch {
             session = LanguageModelSession(instructions: instructions)
-            say(["error": Self.explain(error)])
+            show(["error": Self.explain(error)])
         }
     }
 
@@ -112,13 +130,14 @@ struct Main {
                     let message = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
                 else { continue }
                 if message["cancel"] != nil {
-                    running?.cancel()
+                    chat.stop()
                 } else if let prompt = message["prompt"] as? String {
                     await running?.value
+                    chat.begin() // Here, so that a stop right after it counts.
                     running = Task { @MainActor in await chat.answer(prompt) }
                 }
             }
         } catch {}
-        running?.cancel()
+        exit(0) // Kothar closed the chat. Do not wait for an answer.
     }
 }
