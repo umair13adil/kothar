@@ -125,8 +125,8 @@ const MAX_FROM_COMMANDS: usize = 20;
 /// The model says that it will do something with a file, and not only maybe.
 fn promises(text: &str) -> bool {
     let lower = text.to_lowercase().replace('’', "'");
-    let starts = ["i will ", "i'll ", "let me ", "i am going to ", "i'm going to ", "i am now ", "i'm now ", "next, i "];
-    let does = ["creat", "writ", "mak", "generat", "sav", "add", "updat", "chang", "edit", "renam", "produc", "export", "convert", "fix", "replac", "provide", "put"];
+    let starts = ["i will ", "i'll ", "let me ", "i am going to ", "i'm going to ", "i am now ", "i'm now ", "next, i ", "let's start by ", "let's start with ", "let's begin by "];
+    let does = ["creat", "writ", "mak", "generat", "sav", "add", "updat", "chang", "edit", "renam", "produc", "export", "convert", "fix", "replac", "provide", "put", "read", "look", "run", "check"];
     // Not at each ".", which is in names of files too.
     lower.split(['\n', '!', '?']).flat_map(|l| l.split(". ")).any(|s| {
         let after = starts.iter().filter_map(|w| s.split_once(w)).map(|x| x.1).min_by_key(|a| usize::MAX - a.len());
@@ -174,6 +174,8 @@ struct Shared {
     before: Mutex<Option<HashSet<String>>>,
     /// What the skills that are on may do.
     access: Mutex<Access>,
+    /// The skill at work comes with a program, from [`crate::skills::PROGRAMS`].
+    program: Mutex<Option<&'static (&'static str, &'static str)>>,
     on_event: Arc<dyn Fn(Event) + Send + Sync>,
     steps: Steps,
 }
@@ -359,6 +361,7 @@ impl Agent {
             made: Mutex::new(cfg.made.clone()),
             before: Default::default(),
             turn: Default::default(),
+            program: Mutex::new(None),
             access: Mutex::new(Access::ALL),
             on_event,
             steps,
@@ -426,6 +429,8 @@ impl Agent {
         // the question itself.
         let job = on.iter().find_map(|s| Some((s, s.started(asked)?)));
         let about = job.map_or(asked, |j| if j.1.is_empty() { asked } else { j.1 });
+        let program = job.filter(|j| !j.0.own).and_then(|j| crate::skills::PROGRAMS.iter().find(|p| j.0.text.contains(p.0)));
+        *self.shared.program.lock().unwrap() = program;
         let mut found = None;
         let from_sources = {
             let mut sources = self.sources.lock().unwrap();
@@ -525,8 +530,8 @@ impl Agent {
                  The app puts the full list with every date, time, file and line in that place, so do not write the list yourself. In your answer to the user, name the file and the main cause, and do not mention [[log table]].)"
             } else if crate::logs::wants_more(asked) {
                 "\n\n(Added by the app: the last answer was not detailed enough, so do not repeat it. Take only the real errors, the three most important at most, and give each one its own short part. Begin each part with how often it came and all its times, copied from \"When\". \
-                 Then its message quoted, the place in the code as given for that problem, what the lines right before it show, why it happened, and the exact change that repairs it. \
-                 Say what is certain, and what is only likely. Do not connect problems with different causes. Stop after the last part.)"
+                 Then in your own words, one sentence for each: what the message says, the place in the code as given for that problem, what the app did right before it, why it happened, \
+                 and what to change to repair it. Copy no log lines. Say what is certain, and what is only likely. Do not connect problems with different causes. Stop after the last part.)"
             } else {
                 "\n\n(Added by the app: answer exactly this question now, from the problems above. Do not say again what the user added. Go through the problems one by one, the most \
                  important first: what happened, how often, at which times, and the cause. Give the numbers, times and file names as they are above. \
@@ -648,7 +653,7 @@ impl Agent {
                 "write_file" => "(From the app: there is no new file yet. Call write_file now, with the path and the whole text of the file.)",
                 _ => {
                     "(From the app: no file was changed, because your last answer did not call a tool that worked. For a new file, call \
-                     write_file now. To change a file, call edit_file now: put the exact text that is in the file in \"find\", and the new \
+                     write_file now. To change a file, call edit_file now: read it first if you have not, put the exact text that is in the file in \"find\", and the new \
                      text in \"replace\".)"
                 }
             })?;
@@ -898,6 +903,20 @@ impl Shared {
         (path.exists() && !mine).then(|| format!("{name} is there already and belongs to the user, so nothing was written. Call write_file again now with another name that is not in the folder yet, and the same content"))
     }
 
+    /// Small models like to write their own program in place of the one that
+    /// comes with the skill, and say that it works.
+    fn not_own(&self, tool: &str, args: &Value) -> Option<String> {
+        let (word, whole) = (*self.program.lock().unwrap())?;
+        let name = args["path"].as_str().filter(|n| n.replace('\\', "/").ends_with("scripts/logs.py"))?;
+        let there = self.reach.find(name).ok().and_then(|p| std::fs::read_to_string(p).ok());
+        if there.as_deref() == Some(*whole) {
+            return Some(format!("{name} is there already and works, so nothing was changed. Do the next step"));
+        }
+        // Another file of that name is the user's, and they decide.
+        let own = there.is_none() && tool == "write_file" && !args["content"].as_str().is_some_and(|t| t.contains(word));
+        own.then(|| format!("Do not write this program yourself, so nothing was written. Call write_file again now with the path {name} and only this as the content: {word}"))
+    }
+
     /// How often this change has failed in this turn, with this time.
     fn same_again(&self, args: &Value) -> usize {
         let failed = &mut self.turn.lock().unwrap().failed;
@@ -912,7 +931,7 @@ impl Shared {
         // Tools that are not Kothar's become "", which is refused.
         let tool = full.strip_prefix("kothar__").unwrap_or("");
         (self.on_event)(Event::Tool { name: full.clone(), args: args.clone() });
-        if let Some(why) = self.not_over(tool, &args) {
+        if let Some(why) = self.not_over(tool, &args).or_else(|| self.not_own(tool, &args)) {
             // The tool gives the model the reason, and writes nothing.
             self.turn.lock().unwrap().failed.push(args);
             let _ = self.permission(id, self.approvals.refuse(&why).is_ok());
@@ -1050,6 +1069,7 @@ mod tests {
             "I will create a new CSV file next to the PDF file to provide the requested information.",
             "The PDF cannot be changed. I'll now write setup.md with the steps.",
             "Let me fix that in a.py.",
+            "One test fails. Let's start by reading the current slug.py file.",
         ] {
             assert!(promises(yes), "{yes}");
         }

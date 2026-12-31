@@ -90,8 +90,8 @@ fn sandbox_cases(base: &Path) -> Result<()> {
     let out = sandbox::run(&work, python, 60)?;
     if out.text.contains("python 3") {
         let make = sandbox::run(&work, "python3 -m venv .venv", 100)?;
-        let out = sandbox::run(&work, "python -c \"import sys, os; print('in venv', sys.prefix != sys.base_prefix, os.environ['VIRTUAL_ENV'])\" && pip --version", 60)?;
-        ensure!(out.text.contains("in venv True") && out.text.contains(".venv"), "no venv: {} {}", make.text, out.text);
+        let out = sandbox::run(&work, "python -c \"import sys, os; print('in venv', sys.prefix != sys.base_prefix, os.environ['VIRTUAL_ENV']); open(os.path.join(sys.prefix, 'can-write'), 'w').close()\" && pip --version", 60)?;
+        ensure!(out.text.contains("in venv True") && out.code == Some(0) && out.text.contains(".venv"), "no venv: {} {}", make.text, out.text);
         println!("ok   runs Python, makes a venv and uses it");
         let what = kothar_core::install::read("pip install six").expect("an install");
         let got = sandbox::install(&work, &what, 200)?;
@@ -341,7 +341,7 @@ fn turn((agent, rx): &Talk, skills: &[Skill], prompt: &str, limit: Duration, all
         if Instant::now() > end {
             agent.close();
             let _ = done.join();
-            bail!("no answer after {} s, tools used: {:?}", limit.as_secs(), run.tools);
+            bail!("no answer after {} s, tools used: {:?}, so far: {}", limit.as_secs(), run.tools, run.text);
         }
         match rx.recv_timeout(Duration::from_millis(100)) {
             Ok(Event::Text { text }) => run.text += &text,

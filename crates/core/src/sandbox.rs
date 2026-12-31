@@ -58,6 +58,8 @@ fn start(folder: &Path, command: &str, timeout_secs: u32, internet: bool) -> Res
         }
     }
     readonly.extend(tools.read.iter().map(|p| p.to_string_lossy().into_owned()));
+    // The programs of a venv are in the folder, and read-only would win there.
+    readonly.retain(|p| !Path::new(p).starts_with(&folder) && !Path::new(p).starts_with(&tmp.0));
 
     let containment = if internet && cfg!(target_os = "macos") {
         // pip has macOS check the website's certificate, and that is this
