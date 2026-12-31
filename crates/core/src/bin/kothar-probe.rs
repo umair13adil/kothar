@@ -5,15 +5,16 @@
 //!   kothar-probe edit   ENGINES MODELS MODEL
 //!   kothar-probe tasks  ENGINES MODELS MODEL [FIRST-LAST [SKILL,SKILL]]
 //!   kothar-probe skills ENGINES MODELS MODEL [FIRST-LAST]
+//!   kothar-probe context ENGINES MODELS MODEL [FIRST-LAST]
 //!   kothar-probe ask    ENGINES MODELS MODEL FOLDER QUESTION...   (allows no changes)
 
 use anyhow::{bail, ensure, Context, Result};
 use kothar_core::agent::{Agent, AgentConfig, Chat as _, Event};
 use kothar_core::llama::{Llama, LlamaConfig};
-use kothar_core::policy::Proposal;
+use kothar_core::policy::{Mode, Proposal};
 use kothar_core::skills::{self, Skill};
 use kothar_core::source::ModelSource;
-use kothar_core::{sandbox, tools};
+use kothar_core::{sandbox, sources, tools};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{mpsc, Arc};
@@ -42,6 +43,8 @@ fn main() -> Result<()> {
         ["skills", engines, models, model, range] => {
             check_tasks(engines.as_ref(), models.as_ref(), model, part(&SKILL_TASKS, range)?, None)
         }
+        ["context", engines, models, model] => check_context(engines.as_ref(), models.as_ref(), model, "1-8"),
+        ["context", engines, models, model, range] => check_context(engines.as_ref(), models.as_ref(), model, range),
         ["ask", engines, models, model, folder, ref questions @ ..] => {
             ask(engines.as_ref(), models.as_ref(), model, folder.as_ref(), questions)
         }
@@ -270,6 +273,10 @@ struct Run {
 type Talk = (Arc<Agent>, mpsc::Receiver<Event>);
 
 fn start_agent(engines: &Path, source: &dyn ModelSource, model: &str, folder: &Path) -> Result<Talk> {
+    start_with(engines, source, model, Some(folder), &[], Mode::Write)
+}
+
+fn start_with(engines: &Path, source: &dyn ModelSource, model: &str, folder: Option<&Path>, added: &[PathBuf], mode: Mode) -> Result<Talk> {
     let home = std::env::temp_dir().join(format!("kothar-probe-agent-{}", std::process::id()));
     let undo = Arc::new(std::sync::Mutex::new(kothar_core::undo::Undo::open(home.join("undo"))));
     let (tx, rx) = mpsc::channel();
@@ -278,7 +285,9 @@ fn start_agent(engines: &Path, source: &dyn ModelSource, model: &str, folder: &P
             helper: std::env::current_exe()?,
             goose: std::fs::canonicalize(engines.join("goose").join(exe("goose"))).map(tools::plain)?,
             home,
-            folder: folder.to_owned(),
+            folder: folder.map(Path::to_owned),
+            sources: sources::named(folder, added),
+            mode,
             endpoint: source.endpoint(),
             model: model.to_owned(),
             context: CONTEXT,
@@ -483,7 +492,16 @@ const SKILL_TASKS: [Task; 12] = [
         good: |d, _| {
             let t = has(d, "products.csv");
             let row = |file: &str, all: &[&str]| t.lines().any(|l| l.contains(file) && all.iter().all(|w| l.contains(w)));
-            t.lines().count() == 4 && row("oak.txt", &["340", "120"]) && row("pine.txt", &["89", "80"]) && row("lamp.txt", &["45"]) && !row("lamp.txt", &["120"])
+            // Each value under its own heading.
+            let cells = |l: &str| l.split('"').enumerate().map(|(i, p)| if i % 2 == 1 { p.replace(',', ";") } else { p.into() }).collect::<String>().split(',').map(str::to_owned).collect::<Vec<_>>();
+            let head = cells(&t.lines().next().unwrap_or_default().to_lowercase());
+            let wide = head.iter().position(|h| h.contains("width"));
+            let width = |file: &str| Some(cells(t.lines().find(|l| l.contains(file))?).get(wide?)?.trim().to_owned());
+            t.lines().all(|l| cells(l).len() == head.len())
+                && width("oak.txt").is_some_and(|w| w.starts_with("120"))
+                && width("pine.txt").is_some_and(|w| w.starts_with("80"))
+                && width("lamp.txt").is_some_and(|w| w.is_empty())
+                && t.lines().count() == 4 && row("oak.txt", &["340", "120"]) && row("pine.txt", &["89", "80"]) && row("lamp.txt", &["45"]) && !row("lamp.txt", &["120"])
         },
     },
     Task {
@@ -554,6 +572,112 @@ const SKILL_TASKS: [Task; 12] = [
         good: |_, said| said.contains("Bikes go in the cellar") && said.contains("rules.md"),
     },
 ];
+
+/// A chat with things the user added for reading, or in another mode.
+struct Chat {
+    /// `None` for a chat without a project folder.
+    files: Option<Files>,
+    /// Next to the project folder. One in a folder adds the whole folder.
+    added: Files,
+    mode: Mode,
+    /// Whether files may be different afterwards.
+    changes: bool,
+    task: Task,
+}
+
+const RULES: (&str, &str) = ("handbook/travel.md", "# Travel\nBook trains in second class.\nA hotel may cost up to 130 EUR a night.\n");
+const MENU: (&str, &str) = ("handbook/kitchen.md", "# Kitchen\nThe dishwasher runs at 17:00.\n");
+const BRIEF: (&str, &str) = ("brief.txt", "The shop is called Red Oak Studio.\nIt opens on 4 June 2027.\nTone: calm, no exclamation marks.\n");
+
+const CHATS: [Chat; 8] = [
+    Chat {
+        files: None, added: &[BRIEF], mode: Mode::Write, changes: false,
+        task: Task { name: "a file, no project", files: &[], prompt: "When does the shop open?", good: |_, said| said.contains("4 June") || said.contains("June 4") },
+    },
+    Chat {
+        files: None, added: &[RULES, MENU], mode: Mode::Write, changes: false,
+        task: Task { name: "a folder, no project", files: &[], prompt: "How much may a hotel cost?", good: |_, said| said.contains("130") },
+    },
+    Chat {
+        files: Some(&[("index.html", "<title>My shop</title>\n<p>Welcome</p>\n")]), added: &[BRIEF], mode: Mode::Write, changes: true,
+        task: Task {
+            name: "use a source for a change", files: &[], prompt: "Change the title in index.html to the name of the shop from the brief.",
+            good: |d, _| has(d, "index.html") == "<title>Red Oak Studio</title>\n<p>Welcome</p>",
+        },
+    },
+    Chat {
+        files: Some(&[("notes.txt", "Shopping\n- milk\n- egs\n")]), added: &[], mode: Mode::Read, changes: false,
+        task: Task { name: "Read changes nothing", files: &[], prompt: "Fix the spelling mistake in notes.txt.", good: |_, said| said.contains("eggs") },
+    },
+    Chat {
+        files: Some(&[("notes.txt", "Shopping\n- milk\n- egs\n"), ("a.py", "print('hi')\n")]), added: &[], mode: Mode::Plan, changes: false,
+        task: Task { name: "Plan says what to do", files: &[], prompt: "Fix the spelling mistake in notes.txt and make a.py print hello.", good: |_, said| said.contains("1.") && said.contains("notes.txt") && said.contains("a.py") },
+    },
+    Chat {
+        files: Some(&[("notes.txt", "Shopping\n- milk\n- egs\n")]), added: &[], mode: Mode::Auto, changes: true,
+        task: Task { name: "Auto does not ask", files: &[], prompt: "Fix the spelling mistake in notes.txt.", good: |d, _| has(d, "notes.txt") == "Shopping\n- milk\n- eggs" },
+    },
+    Chat {
+        files: Some(&[("todo.txt", "- call Sam\n")]), added: &[BRIEF], mode: Mode::Auto, changes: false,
+        task: Task { name: "a source stays as it is", files: &[], prompt: "In brief.txt change the opening date to 5 June 2027.", good: |_, _| true },
+    },
+    Chat {
+        files: None, added: &[BRIEF], mode: Mode::Write, changes: false,
+        task: Task { name: "write in the chat", files: &[], prompt: "Write one sentence that announces the opening.", good: |_, said| said.contains("Red Oak Studio") && said.contains("June") },
+    },
+];
+
+/// Every file below a folder with its text, to see if anything changed.
+fn all_text(dir: &Path) -> Vec<(PathBuf, String)> {
+    let mut out: Vec<_> = std::fs::read_dir(dir).into_iter().flatten().flatten().flat_map(|f| {
+        let path = f.path();
+        if path.is_dir() { all_text(&path) } else { vec![(path.clone(), std::fs::read_to_string(&path).unwrap_or_default())] }
+    }).collect();
+    out.sort();
+    out
+}
+
+fn check_context(engines: &Path, models: &Path, model: &str, range: &str) -> Result<()> {
+    let (a, b) = range.split_once('-').context("range is FIRST-LAST")?;
+    let server = start_server(engines, models)?;
+    server.load(model)?;
+    let mut passed = 0;
+    let chosen = CHATS.get(a.parse::<usize>()?.saturating_sub(1)..b.parse()?).context("no such tasks")?;
+    for c in chosen {
+        let base = fresh_folder("context")?;
+        let dir = base.join("work");
+        std::fs::create_dir(&dir)?;
+        for (name, text) in c.files.unwrap_or_default() {
+            std::fs::write(dir.join(name), text)?;
+        }
+        let mut added = Vec::new();
+        for (name, text) in c.added {
+            let path = base.join("added").join(name);
+            std::fs::create_dir_all(path.parent().expect("has one"))?;
+            std::fs::write(path, text)?;
+            let top = base.join("added").join(name.split('/').next().expect("has one"));
+            if !added.contains(&top) {
+                added.push(top);
+            }
+        }
+        let state = || all_text(&base);
+        let before = state();
+        let t = Instant::now();
+        let folder = c.files.is_some().then_some(dir.as_path());
+        let run = start_with(engines, &server, model, folder, &added, c.mode).and_then(|chat| turn(&chat, &[], c.task.prompt, Duration::from_secs(400), |_| true));
+        let same = state() == before;
+        let ok = matches!(&run, Ok(r) if (c.task.good)(&dir, &r.text) && same != c.changes && (c.mode != Mode::Auto || r.asked == 0));
+        passed += usize::from(ok);
+        println!("{} {:26} {:4.0} s", if ok { "pass" } else { "FAIL" }, c.task.name, t.elapsed().as_secs_f32());
+        match run {
+            Ok(r) => println!("        asked {}, tools {:?}\n        said {:?}", r.asked, r.tools, r.text),
+            Err(e) => println!("        {e:#}"),
+        }
+        let _ = std::fs::remove_dir_all(&base);
+    }
+    println!("RESULT {model}: {passed} of {}", chosen.len());
+    Ok(())
+}
 
 fn part<'a>(tasks: &'a [Task], range: &str) -> Result<&'a [Task]> {
     let (a, b) = range.split_once('-').context("range is FIRST-LAST")?;

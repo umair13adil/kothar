@@ -50,7 +50,7 @@ We mean something more personal. The agent works at *your* desk, on *your* files
 
 ![The Models page: Gemma 4 12B picked for a Mac with 16 GB of memory, and other models with the memory each one needs](docs/images/models.png)
 
-**An agent that asks first.** It works in the one folder you choose. You see the exact change before it happens, and you can undo a whole turn.
+**An agent that asks first.** It works in the one folder you choose. You see the exact change before it happens, unless you switch a chat to Auto, and you can undo a whole turn.
 
 ![Kothar on Windows shows a two-line code fix, then asks before it goes online to push it](docs/images/agent.png)
 

@@ -31,6 +31,8 @@ cargo run -p kothar-core --bin kothar-probe -- ask src-tauri/engines MODELS_FOLD
 
 `kothar-probe skills` takes the same arguments as `tasks`, and gives each skill of the gallery one job. `kothar-probe tasks ENGINES MODELS MODEL 1-10 SKILL` shows if a skill gets in the way of ordinary work.
 
+`kothar-probe context` takes the same arguments too, and tries files and folders that were added to a chat, and each mode.
+
 `kothar-probe` runs the phase 0 checks with the same code as the app. `server` needs two models in the folder.
 
 For the installer size and idle memory, build the installer, then run `python3 scripts/measure.py` (it needs `pip install psutil`).
@@ -51,8 +53,9 @@ Run these on your own computer before you open a pull request. The automatic bui
 | `crates/core/src/project.rs`, `skills/folder-*` | What a model is told about a folder: an overview, the code that fits a question, and a skill for each kind of folder. |
 | `crates/core/src/skills.rs`, `skills/` | The skills people can add to a thread, and what each may do. |
 | `crates/core/src/agent.rs` | Talks to goose over the Agent Client Protocol. |
-| `crates/core/src/tools.rs` | The file tools the agent uses, limited to one folder. |
-| `crates/core/src/policy.rs`, `approvals.rs` | When to ask, and proof of what was approved. |
+| `crates/core/src/tools.rs` | The file tools the agent uses, limited to what the chat can reach. |
+| `crates/core/src/sources.rs` | What a chat can reach: its project folder, and what the user added for reading. |
+| `crates/core/src/policy.rs`, `approvals.rs` | The modes, when to ask, and proof of what was approved. |
 | `crates/core/src/sandbox.rs` | Runs commands in the system's sandbox. |
 | `src-tauri`, `ui` | The window. |
 
@@ -64,10 +67,11 @@ Run these on your own computer before you open a pull request. The automatic bui
 
 ## Rules that keep it safe
 
-- A skill gets no more than its card shows. `policy.rs` refuses the rest, whatever the model says.
+- A skill gets no more than its card shows. While it does its job, `policy.rs` refuses the rest, whatever the model says.
 - Kothar uses only the text of a skill that somebody adds from outside. It never copies or runs programs that come with one.
 
-- A change happens only if the app recorded an approval for that exact change. Never add a way around `approvals.rs`.
+- A change happens only if the app recorded an approval for that exact change. Never add a way around `approvals.rs`. In the Auto mode, which only the user can choose, the app records the approval by itself, for changes to files that it can undo. Commands and hidden files such as `.git` ask in every mode.
+- What the user adds to a chat is for reading only. Kothar keeps the path of it and never the text, also not in saved threads. When something is taken away, the model starts again, so that it forgets the text.
 - The page shows file and model text only through `textContent`, never as HTML.
 - Nothing may contact the internet by itself. A model downloads only after a click.
 - Every model in `catalog.rs` is pinned to one version and one SHA-256.

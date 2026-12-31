@@ -11,9 +11,10 @@ use kothar_core::download;
 use kothar_core::library::{self, Local};
 use kothar_core::llama::{Llama, LlamaConfig};
 use kothar_core::project;
-use kothar_core::policy::Proposal;
+use kothar_core::policy::{Mode, Proposal};
 use kothar_core::skills::{self, Skill};
 use kothar_core::source::ModelSource;
+use kothar_core::sources::{self, Source};
 use kothar_core::undo::{Restored, Undo};
 use settings::Settings;
 use std::collections::HashMap;
@@ -58,6 +59,8 @@ struct Talk {
     undo: Arc<Mutex<Undo>>,
     /// Questions to the user that are open, with what they are about.
     asks: HashMap<u64, String>,
+    /// The names the model knows the sources by.
+    names: Vec<String>,
 }
 
 type Reply<T> = Result<T, String>;
@@ -215,39 +218,87 @@ struct Opened {
     questions: Vec<&'static str>,
     /// Files of the last turn that can be put back.
     undo: usize,
-    /// The folder of a saved thread is gone, so it can only chat.
+    /// The folder of a saved thread is gone.
     missing: bool,
+    #[serde(flatten)]
+    context: Context,
+    mode: Mode,
+    parent: Option<String>,
+    /// What could not be added, in words for the user.
+    said: Vec<String>,
 }
 
-/// Starts a thread, in a project folder or as a plain chat. With `keep` it
-/// goes on with the open one, and with `id` with a saved one.
+/// What the open thread can reach.
+#[derive(serde::Serialize)]
+struct Context {
+    folder: Option<PathBuf>,
+    sources: Vec<Shown>,
+}
+
+#[derive(serde::Serialize)]
+struct Shown {
+    #[serde(flatten)]
+    source: Source,
+    /// It is not where it was.
+    gone: bool,
+}
+
+impl Context {
+    fn of(t: &Thread) -> Self {
+        let sources = sources::named(t.folder.as_deref(), &t.sources);
+        Self { folder: t.folder.clone(), sources: sources.into_iter().map(|source| Shown { gone: !source.path.exists(), source }).collect() }
+    }
+}
+
+/// How a new thread starts. The page sends only what applies.
+#[derive(Default, serde::Deserialize)]
+#[serde(default)]
+struct Start {
+    folder: Option<PathBuf>,
+    sources: Vec<PathBuf>,
+    /// Go on with the open thread, with another model or context.
+    keep: bool,
+    /// Go on with this saved one.
+    id: Option<String>,
+    /// Start a side chat from this one.
+    beside: Option<String>,
+}
+
+/// Opens a thread, and starts the model on it.
 #[tauri::command(async)]
-fn open_thread(app: tauri::AppHandle, state: State<App>, folder: Option<PathBuf>, keep: bool, id: Option<String>) -> Reply<Opened> {
+fn open_thread(app: tauri::AppHandle, state: State<App>, start: Start) -> Reply<Opened> {
     let _one = state.changing.lock().unwrap();
     let p = places(&app).map_err(text)?;
     let model = state.model.lock().unwrap().clone().ok_or("Choose a model first.")?;
     close_chat(&state);
-    let (opened, id, undo, folder) = {
+    let (opened, thread, undo, said) = {
         let mut talk = state.talk.lock().unwrap();
+        let mut said = Vec::new();
         // An answer may have been on its way. Keep the part that is here.
         talk.thread.save(&p.threads).map_err(text)?;
-        if let Some(id) = id {
+        if let Some(id) = start.id {
             talk.thread = threads::read(&p.threads, &id).map_err(text)?;
-        } else if !keep {
-            talk.thread = Thread::new(folder);
+        } else if let Some(id) = start.beside {
+            talk.thread = Thread::beside(&threads::read(&p.threads, &id).map_err(text)?);
+        } else if !start.keep {
+            talk.thread = Thread::new(start.folder);
+            said = change(&mut talk.thread, &start.sources, &[], None);
         }
         talk.thread.model = model.clone();
-        talk.recap = !talk.thread.turns.is_empty();
+        talk.recap = !talk.thread.turns.is_empty() || talk.thread.from.is_some();
         talk.opened += 1;
         talk.asks.clear();
-        if !keep {
+        talk.names = sources::named(talk.thread.folder.as_deref(), &talk.thread.sources).into_iter().map(|s| s.name).collect();
+        if !start.keep {
             let dir = threads::place(&p.threads, &talk.thread.id).map_err(text)?;
             talk.undo = Arc::new(Mutex::new(Undo::open(dir.join("undo"))));
         }
-        (talk.opened, talk.thread.id.clone(), talk.undo.clone(), talk.thread.folder.clone())
+        (talk.opened, Thread { turns: Vec::new(), ..talk.thread.clone() }, talk.undo.clone(), said)
     };
-    let missing = folder.as_ref().is_some_and(|f| !f.is_dir());
-    let folder = folder.filter(|_| !missing);
+    let reach = Context::of(&thread);
+    let missing = thread.folder.as_ref().is_some_and(|f| !f.is_dir());
+    let folder = thread.folder.clone().filter(|_| !missing);
+    let sources: Vec<Source> = reach.sources.iter().filter(|s| !s.gone).map(|s| s.source.clone()).collect();
     let window = app.clone();
     let on_event = move |e: Event| {
         let state = window.state::<App>();
@@ -260,6 +311,7 @@ fn open_thread(app: tauri::AppHandle, state: State<App>, folder: Option<PathBuf>
             let what = about(proposal, talk.thread.folder.as_deref());
             talk.asks.insert(*id, what);
         }
+        let (names, folder_of) = (talk.names.clone(), talk.thread.folder.clone());
         if let Some(turn) = talk.thread.turns.last_mut() {
             match &e {
                 Event::Text { text } => turn.add_text(text),
@@ -269,31 +321,31 @@ fn open_thread(app: tauri::AppHandle, state: State<App>, folder: Option<PathBuf>
                 Event::Tool { name, args } if ["list_files", "read_file", "search_files", "skill"].iter().any(|t| name.ends_with(t)) => {
                     turn.parts.push(Part::Tool { name: name.clone(), args: args.clone() });
                 }
-                Event::Step { step } => turn.set_step(step),
-                Event::Tool { .. } | Event::Ask { .. } | Event::Plan { .. } | Event::Memory { .. } => {}
+                Event::Auto { proposal } => turn.parts.push(Part::Decided { what: about(proposal, folder_of.as_deref()), allowed: true, auto: true }),
+                Event::Step { step } => turn.set_step(step, &names),
+                Event::Tool { .. } | Event::Ask { .. } | Event::Plan { .. } | Event::Memory { .. } | Event::Context { .. } => {}
             }
         }
         drop(talk);
         let _ = window.emit("agent", e);
     };
     let (chat, tools): (Arc<dyn Chat>, bool) = if model == apple::ID {
-        (Arc::new(Apple::start(&p.apple, on_event).map_err(text)?), false)
+        (Arc::new(Apple::start(&p.apple, sources, on_event).map_err(text)?), false)
     } else {
         let can = state.local.lock().unwrap().iter().any(|m| m.id == model && m.tools);
-        let tools = can && folder.is_some();
+        let tools = can && (folder.is_some() || !sources.is_empty());
         let endpoint = {
             let server = state.server.lock().unwrap();
             server.as_ref().ok_or("Choose a model first.")?.llama.endpoint()
         };
-        // A plain chat still needs some folder to start in. This one is empty.
-        let empty = p.data.join("chat");
-        std::fs::create_dir_all(&empty).map_err(text)?;
         let agent = Agent::start(
             &AgentConfig {
                 helper: p.helper,
                 goose: p.goose,
                 home: p.data.join("agent"),
-                folder: if tools { folder.clone().expect("checked") } else { empty },
+                folder: folder.clone(),
+                sources,
+                mode: thread.mode,
                 endpoint,
                 model,
                 context: context(),
@@ -305,6 +357,8 @@ fn open_thread(app: tauri::AppHandle, state: State<App>, folder: Option<PathBuf>
         .map_err(text)?;
         (Arc::new(agent), tools)
     };
+    // The mode may have changed meanwhile.
+    chat.set_mode(state.talk.lock().unwrap().thread.mode);
     *state.chat.lock().unwrap() = Some(chat);
     let mut questions = Vec::new();
     if let (Some(f), true) = (folder, tools) {
@@ -317,7 +371,88 @@ fn open_thread(app: tauri::AppHandle, state: State<App>, folder: Option<PathBuf>
         .map_err(text)?;
     }
     let undo = undo.lock().unwrap().len();
-    Ok(Opened { id, tools, questions, undo, missing })
+    Ok(Opened { id: thread.id, tools, questions, undo, missing, context: reach, mode: thread.mode, parent: thread.parent, said })
+}
+
+/// Adds and takes away what a thread can reach. Returns what could not be
+/// added, in words for the user.
+fn change(t: &mut Thread, add: &[PathBuf], remove: &[PathBuf], work_in: Option<PathBuf>) -> Vec<String> {
+    t.sources.retain(|s| !remove.contains(s));
+    if t.folder.as_ref().is_some_and(|f| remove.contains(f)) {
+        t.folder = None;
+    }
+    let mut said = Vec::new();
+    let mut checked = |path: &PathBuf| sources::check(path).map_err(|e| said.push(text(e))).ok();
+    let work_in = work_in.and_then(|f| checked(&f)).filter(|f| f.is_dir());
+    let added: Vec<PathBuf> = add.iter().filter_map(checked).collect();
+    if let Some(f) = work_in {
+        // The old one stays, for reading.
+        t.sources.retain(|s| !s.starts_with(&f));
+        if let Some(old) = t.folder.replace(f).filter(|old| Some(old) != t.folder.as_ref()) {
+            t.sources.push(old);
+        }
+    }
+    for path in added {
+        let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+        if t.folder.iter().chain(&t.sources).any(|have| path.starts_with(have)) {
+            said.push(format!("This chat can already read {name}."));
+        } else if t.folder.is_none() && path.is_dir() {
+            t.sources.retain(|s| !s.starts_with(&path));
+            t.folder = Some(path);
+        } else if t.sources.len() >= sources::MAX_SOURCES {
+            said.push(format!("{name} was not added. {} is the most.", sources::MAX_SOURCES));
+        } else {
+            t.sources.retain(|s| !s.starts_with(&path));
+            t.sources.push(path);
+        }
+    }
+    said
+}
+
+#[derive(serde::Serialize)]
+struct Changed {
+    #[serde(flatten)]
+    context: Context,
+    said: Vec<String>,
+    /// The model was stopped. Call `open_thread` with `keep` next.
+    stopped: bool,
+}
+
+/// Changes what the open thread can reach. The model is stopped at once, so
+/// that it forgets what was taken away: only a new start does that for sure.
+#[tauri::command(async)]
+fn change_context(app: tauri::AppHandle, state: State<App>, add: Vec<PathBuf>, remove: Vec<PathBuf>, work_in: Option<PathBuf>) -> Reply<Changed> {
+    let _one = state.changing.lock().unwrap();
+    let p = places(&app).map_err(text)?;
+    let (context, said, stopped) = {
+        let mut talk = state.talk.lock().unwrap();
+        let before = (talk.thread.folder.clone(), talk.thread.sources.clone());
+        let said = change(&mut talk.thread, &add, &remove, work_in);
+        let stopped = before != (talk.thread.folder.clone(), talk.thread.sources.clone());
+        talk.thread.save(&p.threads).map_err(text)?;
+        (Context::of(&talk.thread), said, stopped)
+    };
+    if stopped {
+        close_chat(&state);
+    }
+    Ok(Changed { context, said, stopped })
+}
+
+/// Counts at once, also for an answer that is on its way.
+#[tauri::command(async)]
+fn set_mode(app: tauri::AppHandle, state: State<App>, mode: Mode) -> Reply<()> {
+    if let Some(chat) = &*state.chat.lock().unwrap() {
+        chat.set_mode(mode);
+    }
+    let mut talk = state.talk.lock().unwrap();
+    talk.thread.mode = mode;
+    talk.thread.save(&places(&app).map_err(text)?.threads).map_err(text)
+}
+
+/// The main chat of the open thread, with its side chats.
+#[tauri::command(async)]
+fn family(app: tauri::AppHandle, id: String) -> Reply<Option<threads::Head>> {
+    Ok(threads::family(&places(&app).map_err(text)?.threads, &id))
 }
 
 /// A change in one line, for the saved thread.
@@ -341,8 +476,8 @@ fn chat(state: &State<App>) -> Reply<Arc<dyn Chat>> {
     state.chat.lock().unwrap().clone().ok_or_else(|| "Start a chat first.".into())
 }
 
-/// The end of the conversation, for a model that has not seen it.
-fn recap(turns: &[Turn], limit: usize) -> String {
+/// The end of a conversation, with the newest turns that fit.
+fn said(turns: &[Turn], limit: usize) -> String {
     let mut parts = Vec::new();
     let mut size = 0;
     for t in turns.iter().rev() {
@@ -354,11 +489,20 @@ fn recap(turns: &[Turn], limit: usize) -> String {
         }
         parts.push(part);
     }
-    if parts.is_empty() {
-        return String::new();
-    }
     parts.reverse();
-    format!("This is the conversation so far:\n\n{}\nGo on with it. The user's new message:\n\n", parts.join("\n"))
+    parts.join("\n")
+}
+
+/// What a model that has not seen a conversation is told of it. `before` is
+/// from the chat that this one was started from.
+fn recap(before: &str, turns: &[Turn], limit: usize) -> String {
+    let now = said(turns, limit);
+    let before = if before.is_empty() { String::new() } else { format!("This is a new chat on the side of another one. This was said in the other one, for you to know:\n\n{before}\n") };
+    match (before.is_empty(), now.is_empty()) {
+        (true, true) => String::new(),
+        (false, true) => format!("{before}\nThe user's first message in the new chat:\n\n"),
+        _ => format!("{before}This is the conversation so far:\n\n{now}\nGo on with it. The user's new message:\n\n"),
+    }
 }
 
 /// Returns how many files can be put back. Without `text` the model says what
@@ -372,7 +516,10 @@ fn send(app: tauri::AppHandle, state: State<App>, text: Option<String>, skills: 
     let (earlier, opened, undo) = {
         let mut talk = state.talk.lock().unwrap();
         let earlier = if std::mem::take(&mut talk.recap) {
-            recap(&talk.thread.turns, if small { 3_000 } else { 16_000 })
+            let room = if small { 3_000 } else { 16_000 };
+            let from = talk.thread.from.as_ref().and_then(|(id, n)| Some((threads::read(&p.threads, id).ok()?, *n)));
+            let before = from.map_or(String::new(), |(t, n)| said(&t.turns[..n.min(t.turns.len())], room / 2));
+            recap(&before, &talk.thread.turns, if before.is_empty() { room } else { room / 2 })
         } else {
             String::new()
         };
@@ -404,7 +551,7 @@ fn answer(state: State<App>, id: u64, allow: bool) -> Reply<()> {
     let mut talk = state.talk.lock().unwrap();
     if let Some(what) = talk.asks.remove(&id) {
         if let Some(turn) = talk.thread.turns.last_mut() {
-            turn.parts.push(Part::Decided { what, allowed: allow });
+            turn.parts.push(Part::Decided { what, allowed: allow, auto: false });
         }
     }
     Ok(())
@@ -452,12 +599,16 @@ fn rename_thread(app: tauri::AppHandle, state: State<App>, id: String, title: St
     t.save(&p.threads).map_err(text)
 }
 
-/// Also ends it if it is the open one.
+/// Also deletes its side chats, and ends the open one if it goes too.
 #[tauri::command(async)]
 fn delete_thread(app: tauri::AppHandle, state: State<App>, id: String) -> Reply<()> {
     let _one = state.changing.lock().unwrap();
     let p = places(&app).map_err(text)?;
-    if state.talk.lock().unwrap().thread.id == id {
+    let open = {
+        let talk = state.talk.lock().unwrap();
+        talk.thread.id == id || talk.thread.parent.as_ref() == Some(&id)
+    };
+    if open {
         {
             let mut talk = state.talk.lock().unwrap();
             talk.opened += 1; // A late answer must not save it again.
@@ -557,7 +708,7 @@ fn main() {
         .plugin(tauri_plugin_dialog::init())
         .manage(App::default())
         .invoke_handler(tauri::generate_handler![
-            setup, use_model, open_thread, list_threads, read_thread, rename_thread, delete_thread, export_thread, send, answer, stop, undo, get_model, stop_download, add_model, apple_settings,
+            setup, use_model, open_thread, change_context, set_mode, family, list_threads, read_thread, rename_thread, delete_thread, export_thread, send, answer, stop, undo, get_model, stop_download, add_model, apple_settings,
             list_skills, look_at_skill, add_skill, remove_skill
         ])
         .build(tauri::generate_context!())
@@ -577,7 +728,7 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
-    use super::{recap, Turn};
+    use super::{change, recap, said, Thread, Turn};
 
     #[test]
     fn recap_keeps_the_newest_turns() {
@@ -586,8 +737,31 @@ mod tests {
             t.add_text(reply);
             t
         };
-        let r = recap(&[turn(&"old".repeat(50), "a"), turn("new", "b")], 60);
+        let r = recap("", &[turn(&"old".repeat(50), "a"), turn("new", "b")], 60);
         assert!(r.contains("User: new\nAssistant: b") && !r.contains("old"));
-        assert_eq!(recap(&[], 60), "");
+        assert_eq!(recap("", &[], 60), "");
+        let side = recap(&said(&[turn("main", "b")], 60), &[], 60);
+        assert!(side.contains("User: main") && side.contains("first message in the new chat") && !side.contains("so far"));
+    }
+
+    #[test]
+    fn context_is_added_and_taken_away() {
+        let base = std::env::temp_dir().join(format!("kothar-context-{}", std::process::id()));
+        for d in ["work/src", "book"] {
+            std::fs::create_dir_all(base.join(d)).unwrap();
+        }
+        let base = kothar_core::tools::canonical_root(&base).unwrap();
+        std::fs::write(base.join("memo.txt"), "x").unwrap();
+        std::fs::write(base.join("work/a.txt"), "x").unwrap();
+        let (work, book, memo) = (base.join("work"), base.join("book"), base.join("memo.txt"));
+        let mut t = Thread::new(None);
+        assert!(change(&mut t, &[memo.clone(), work.clone(), book.clone()], &[], None).is_empty());
+        assert_eq!((t.folder.as_ref(), &t.sources), (Some(&work), &vec![memo.clone(), book.clone()]), "the first folder is the project");
+        assert_eq!(change(&mut t, &[work.join("a.txt"), memo.clone(), base.join("gone")], &[], None).len(), 3);
+        change(&mut t, &[], &[], Some(book.clone()));
+        assert_eq!((t.folder.as_ref(), &t.sources), (Some(&book), &vec![memo.clone(), work.clone()]), "they changed places");
+        change(&mut t, &[], &[book, memo], None);
+        assert_eq!((t.folder, t.sources), (None, vec![work]));
+        std::fs::remove_dir_all(base).unwrap();
     }
 }

@@ -141,15 +141,17 @@ function drawSkills() {
 
 /* The ones that are on, at the message box and on the start page */
 
+function turnOff(id, list) {
+  untried.delete(id);
+  list.splice(list.indexOf(id), 1);
+  drawChips();
+  drawSkills();
+  skillIdeas();
+}
+
 function chip(id, list) {
   const s = skill(id);
-  const b = button("", "chip", () => {
-    untried.delete(id);
-    list.splice(list.indexOf(id), 1);
-    drawChips();
-    drawSkills();
-    skillIdeas();
-  });
+  const b = button("", "chip", () => turnOff(id, list));
   b.append(seal(id), s.title, el("span", "", "×"));
   b.setAttribute("aria-label", `Turn off ${s.title}`);
   return b;
@@ -160,6 +162,7 @@ function drawChips() {
   $("chips").replaceChildren(...on.filter(skill).map((id) => chip(id, on)), add("thread"));
   $("home-skills").replaceChildren(...later.filter(skill).map((id) => chip(id, later)), add("home"));
   $("home-skills-what").textContent = later.length ? "Your next thread starts with:" : "Give your next thread a skill:";
+  drawContext();
 }
 
 /** Something to say for each skill that is on, until the user writes. */

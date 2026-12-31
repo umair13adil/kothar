@@ -12,6 +12,8 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::path::PathBuf;
 
+const WHY: &str = "why-not.txt";
+
 #[derive(Clone)]
 pub struct Approvals(pub PathBuf);
 
@@ -30,6 +32,23 @@ impl Approvals {
 
     pub fn use_up(&self, tool: &str, args: &Value, changes: &[Change]) -> bool {
         self.file(tool, args, changes).is_ok_and(|f| std::fs::remove_file(f).is_ok())
+    }
+
+    /// The next change must not happen. The tools tell the model why. An
+    /// approval that was not used does not count any more either.
+    pub fn refuse(&self, why: &str) -> Result<()> {
+        for f in std::fs::read_dir(&self.0)?.flatten() {
+            std::fs::remove_file(f.path())?;
+        }
+        std::fs::write(self.0.join(WHY), why)?;
+        Ok(())
+    }
+
+    pub fn why_not(&self) -> Option<String> {
+        let file = self.0.join(WHY);
+        let why = std::fs::read_to_string(&file).ok()?;
+        let _ = std::fs::remove_file(file);
+        Some(why)
     }
 
     fn file(&self, tool: &str, args: &Value, changes: &[Change]) -> Result<PathBuf> {

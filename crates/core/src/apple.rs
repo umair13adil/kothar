@@ -6,6 +6,7 @@
 
 use crate::agent::{with_skills, Chat, Event};
 use crate::skills::{self, Skill};
+use crate::sources::{Source, Sources};
 use crate::steps::Steps;
 use anyhow::{bail, Context, Result};
 use serde_json::{json, Value};
@@ -15,6 +16,9 @@ use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::mpsc::{channel, Receiver};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+
+/// Characters of the user's files. Its whole memory is about 12,000.
+const SOURCES: usize = 3_000;
 
 /// Not a file name a model could have.
 pub const ID: &str = "apple-intelligence";
@@ -56,13 +60,15 @@ pub struct Apple {
     /// One message each time an answer ends.
     ends: Mutex<Receiver<Result<(), String>>>,
     steps: Steps,
+    sources: Vec<Source>,
+    on_event: Arc<dyn Fn(Event) + Send + Sync>,
 }
 
 impl Apple {
-    pub fn start(program: &Path, on_event: impl Fn(Event) + Send + Sync + 'static) -> Result<Self> {
+    pub fn start(program: &Path, sources: Vec<Source>, on_event: impl Fn(Event) + Send + Sync + 'static) -> Result<Self> {
         let on_event: Arc<dyn Fn(Event) + Send + Sync> = Arc::new(on_event);
         let steps = Steps::new(on_event.clone(), None);
-        let map = steps.clone();
+        let (map, tell) = (steps.clone(), on_event.clone());
         let mut child = Command::new(program)
             .arg("chat")
             .stdin(Stdio::piped())
@@ -92,7 +98,7 @@ impl Apple {
                 }
             }
         });
-        Ok(Self { child: Mutex::new(child), stdin: Mutex::new(stdin), ends: Mutex::new(rx), steps })
+        Ok(Self { child: Mutex::new(child), stdin: Mutex::new(stdin), ends: Mutex::new(rx), steps, sources, on_event: tell })
     }
 
     fn send(&self, message: Value) -> Result<()> {
@@ -111,6 +117,13 @@ impl Chat for Apple {
         let mut brief = skills::brief(skills, text, &mut Vec::new(), false);
         for b in &mut brief {
             b.1 = b.1.chars().take(4_000).collect();
+        }
+        let mut sources = Sources::new(self.sources.clone(), SOURCES);
+        brief.splice(0..0, sources.news());
+        (self.on_event)(Event::Context { held: sources.held() });
+        let places = sources.related(text);
+        if !places.is_empty() {
+            brief.push(("Parts of what you added".into(), places.chars().take(SOURCES).collect()));
         }
         let prompt = with_skills(earlier, &brief, text);
         given.extend(brief);
@@ -180,7 +193,7 @@ done
 
         let said = Arc::new(Mutex::new(String::new()));
         let log = said.clone();
-        let a = Apple::start(&p, move |e| {
+        let a = Apple::start(&p, Vec::new(), move |e| {
             if let Event::Text { text } = e {
                 log.lock().unwrap().push_str(&text);
             }

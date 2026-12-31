@@ -12,6 +12,7 @@
   <button id="to-chat" class="soft" hidden></button>
   <button id="new" class="plain" hidden>New thread</button>
   <span class="gap"></span>
+  <button id="to-context" class="soft" aria-pressed="false" hidden>Context</button>
   <button id="to-map" class="soft" aria-pressed="false" hidden>Map</button>
   <button id="download" class="soft" hidden></button>
   <button id="to-threads" class="soft">Threads</button>
@@ -50,12 +51,13 @@
   <section aria-labelledby="home-skills-what"><p id="home-skills-what" class="muted"></p><div id="home-skills" class="row"></div></section>
   <section id="recent" hidden><h2>Recent projects</h2><div id="folders"></div></section>
   <section id="latest" hidden><h2>Recent threads</h2><div id="last-threads"></div></section>
-  <p class="muted">Kothar can't open anything outside the folder you pick.</p>
+  <p class="muted">Or drop files and folders anywhere in this window. Kothar can't open anything you didn't pick.</p>
   <div id="home-problem" role="alert"></div>
 </main>
 
 <div id="desk" hidden>
 <div id="talk">
+<nav id="tabs" aria-label="This chat and its side chats"></nav>
 <main id="thread" class="page">
   <h1 id="title"></h1>
   <p id="where" class="muted"></p>
@@ -65,19 +67,38 @@
 <form id="composer">
   <div id="chips" role="group" aria-label="Skills in this thread"></div>
   <textarea id="text" rows="1" aria-label="Message"></textarea>
+  <button id="mode" type="button" class="tint" aria-haspopup="menu" aria-expanded="false"></button>
   <select id="model" aria-label="Model"></select>
   <button id="stop" type="button" class="tint" hidden>Stop</button>
   <button id="send" class="coral">Send</button>
+  <div id="modes" class="card" role="menu" aria-label="What this chat may do" hidden></div>
 </form>
 </div>
-<aside id="map" aria-label="Map of the steps" hidden>
-  <div class="top"><h2>Live map</h2><button id="map-close" class="plain" aria-label="Close the map">Close</button></div>
+<aside id="map" hidden>
+  <div class="top"><h2 id="panel-title"></h2><button id="map-close" class="plain" aria-label="Close this panel">Close</button></div>
   <div id="memory" hidden>
     <p id="memory-text"></p>
     <div class="meter"><i></i></div>
   </div>
-  <div id="trees"></div>
-  <p id="map-help" class="muted">Send a message, and each step shows up here as it happens.</p>
+  <div id="context-box">
+    <ul id="parts" hidden></ul>
+    <div id="drop">
+      <b>Drop files or folders here</b>
+      <span>This chat remembers where they are and reads them fresh each time. Nothing is copied.</span>
+      <div class="row"><button id="add-files" class="tint">Add files</button><button id="add-folder" class="tint">Add a folder</button></div>
+    </div>
+    <h3>This chat can reach</h3>
+    <ul id="reach-folder"></ul>
+    <ul id="reach-sources" aria-label="For reading"></ul>
+    <h3 id="reach-skills-what" hidden>Skills</h3>
+    <ul id="reach-skills"></ul>
+    <details id="looked" hidden><summary id="looked-what"></summary><ul id="looked-list"></ul></details>
+    <p class="muted">Nothing else of yours is open to this chat, and it can't go online.</p>
+  </div>
+  <div id="map-box">
+    <div id="trees"></div>
+    <p id="map-help" class="muted">Send a message, and each step shows up here as it happens.</p>
+  </div>
 </aside>
 </div>
 
@@ -94,7 +115,7 @@
   <div class="row" id="find"><input id="skill-search" type="search" placeholder="Search skills" aria-label="Search skills"><div id="groups" class="row" role="group" aria-label="Kind of skill"></div></div>
   <div id="gallery"></div>
   <p id="no-skill" class="muted" hidden>No skill fits that.</p>
-  <p class="muted">The skills in the gallery were written for Kothar. What is struck out is blocked by Kothar, not just by the model. Kothar asks you before each change and each command.</p>
+  <p class="muted">The skills in the gallery were written for Kothar. What is struck out is blocked by Kothar while the skill does its job, not just by the model. Kothar asks you before each change and each command.</p>
 </main>
 
 <dialog id="skill-dialog" class="card" aria-labelledby="skill-dialog-title">
@@ -115,7 +136,9 @@
   <div id="cards"></div>
   <section id="list" class="card" aria-label="All models"></section>
 </main>
+<div id="drop-note" class="card" aria-hidden="true">Drop to add it. Kothar keeps only the path.</div>
 <script src="skills.js"></script>
+<script src="context.js"></script>
 <script src="main.js"></script>
 </body>
 </html>

@@ -9,7 +9,7 @@ const chat = $("chat");
 let setup = null; // What the computer has, from the Rust side.
 let model = null; // The id of the model in use, or being loaded.
 let ready = Promise.resolve(false); // Settles once the model is loaded.
-let thread = null; // { folder, tools }, or null when none is open.
+let thread = null; // { folder, sources, mode, parent, tools, missing }, or null when none is open.
 let download = null; // { id, got, total, checking } while one runs.
 let after = null; // What to do when the download is done.
 let opened = null; // The id of the open thread.
@@ -43,7 +43,7 @@ const nameOf = (id) => (id === APPLE ? "Apple Intelligence" : (local(id) ?? offe
 function show(page) {
   for (const id of ["welcome", "home", "threads", "skills", "models"]) $(id).hidden = id !== page;
   $("desk").hidden = page !== "thread";
-  $("to-map").hidden = page !== "thread";
+  $("to-map").hidden = $("to-context").hidden = page !== "thread";
   $("bar").hidden = page === "welcome";
   $("to-chat").hidden = $("new").hidden = !thread;
   for (const [id, p] of [["to-chat", "thread"], ["to-threads", "threads"], ["to-skills", "skills"], ["to-models", "models"]]) {
@@ -83,7 +83,7 @@ async function look() {
 function drawFolders() {
   $("recent").hidden = !setup.folders.length;
   $("folders").replaceChildren(...setup.folders.map((f) => {
-    const b = button("", "folder", () => openThread(f));
+    const b = button("", "folder", () => openThread({ folder: f }));
     b.append(leaf(f), el("span", "", f));
     return b;
   }));
@@ -103,6 +103,12 @@ function threadButton(t) {
   const b = button("", "folder", () => openSaved(t.id));
   b.append(el("b", "", t.title), el("span", "", `${t.folder ? leaf(t.folder) : "Chat"}, ${when(t.updated)}`));
   if (t.found) b.append(el("span", "", t.found));
+  if (t.sides.length) {
+    const n = el("span", "count", t.sides.length);
+    n.title = sidesText(t.sides.length);
+    n.setAttribute("aria-label", sidesText(t.sides.length));
+    b.firstChild.append(" ", n);
+  }
   return b;
 }
 
@@ -135,7 +141,12 @@ function savedRow(t) {
     b.setAttribute("aria-label", `${text}: ${t.title}`);
     return b;
   };
-  const normal = () => row.replaceChildren(threadButton(t), small("Rename", rename), small("Export", () => exportThread(t)), small("Delete", remove));
+  const sides = el("div", "sides");
+  sides.hidden = !$("search").value.trim();
+  sides.append(...t.sides.map(savedRow));
+  const more = small(sidesText(t.sides.length), () => { sides.hidden = !sides.hidden; more.setAttribute("aria-expanded", !sides.hidden); });
+  more.setAttribute("aria-expanded", !sides.hidden);
+  const normal = () => row.replaceChildren(threadButton(t), ...(t.sides.length ? [more] : []), small("Rename", rename), small("Export", () => exportThread(t)), small("Delete", remove), ...(t.sides.length ? [sides] : []));
   const rename = () => {
     const name = el("input");
     name.value = t.title;
@@ -146,6 +157,7 @@ function savedRow(t) {
         await invoke("rename_thread", { id: t.id, title: name.value });
         t.title = name.value.trim();
         normal();
+        drawTabs();
       } catch (e) {
         problem(e);
       }
@@ -161,13 +173,14 @@ function savedRow(t) {
     const yes = button("Delete for good", "", async () => {
       try {
         await invoke("delete_thread", { id: t.id });
-        if (opened === t.id) closeThread();
+        if (opened === t.id || thread?.parent === t.id) closeThread();
+        else drawTabs();
         drawThreads();
       } catch (e) {
         problem(e);
       }
     });
-    row.replaceChildren(el("div", "folder", `Delete "${t.title}"? The files in your folder stay.`), yes, button("Keep it", "plain", normal));
+    row.replaceChildren(el("div", "folder", `Delete "${t.title}"${t.sides.length ? ` and its ${sidesText(t.sides.length)}` : ""}? The files in your folder stay.`), yes, button("Keep it", "plain", normal));
     yes.focus();
   };
   normal();
@@ -190,7 +203,7 @@ async function openSaved(id) {
   calm();
   try {
     const t = await invoke("read_thread", { id });
-    openThread(t.folder, false, t);
+    openThread({ id, folder: t.folder }, { saved: t });
   } catch (e) {
     problem(e);
   }
@@ -205,7 +218,7 @@ function drawSaved(t) {
     for (const p of turn.parts) {
       if (p.type === "decided") {
         bubble = null;
-        add(el("div", "step", decided(p.allowed, p.what)));
+        add(el("div", "step", p.auto ? `Changed ${p.what} in Auto mode` : decided(p.allowed, p.what)));
       } else hear(p);
     }
   }
@@ -215,6 +228,7 @@ function drawSaved(t) {
 function closeThread() {
   turn++;
   thread = opened = null;
+  waitingFor = [];
   mapClear();
   chat.replaceChildren();
   $("to-chat").hidden = $("new").hidden = true;
@@ -470,7 +484,7 @@ function switchTo(id) {
   useModel(id);
   if (!thread) return show("home");
   show("thread");
-  if (id !== old) openThread(thread.folder, true);
+  if (id !== old) openThread({ keep: true });
 }
 
 $("model").onchange = () => {
@@ -482,29 +496,35 @@ $("model").onchange = () => {
 
 /* Threads */
 
-/** `saved` is a thread from the list, to go on with. */
-async function openThread(folder, keep = false, saved = null) {
+/** `start` says which one, as the Rust side takes it. `saved` is a thread from
+    the list. `from` is the name of the chat that a side chat starts from. */
+async function openThread(start, { saved = null, note = null, introduce: again = false, from = null } = {}) {
   const mine = ++turn;
   if (!model) return show("models");
+  const { keep = false, beside = null } = start;
+  const folder = keep || beside ? thread.folder : (start.folder ?? null);
   // Steps of the closed thread can no longer be answered or taken back.
   for (const n of chat.querySelectorAll(".ask, .undo")) n.remove();
-  thread = { folder, tools: false };
   bubble = null;
   mapNewModel();
   if (!keep) {
+    const old = beside ? thread : null;
+    thread = { folder, sources: old?.sources ?? [], mode: saved?.mode ?? old?.mode ?? "write", parent: saved?.parent ?? null, tools: false };
     mapClear();
     chat.replaceChildren();
+    $("tabs").replaceChildren();
     opened = null;
+    looked = new Set();
+    waitingFor = [];
     // A saved thread has its own. A new one takes those chosen for it.
-    on = saved ? [...saved.skills] : later;
-    if (!saved) later = [];
+    if (!beside) on = saved ? [...saved.skills] : later;
+    if (!saved && !beside) later = [];
     forNext = false;
     drawChips();
   }
+  if (from) add(el("p", "note", `A side chat of "${from}". It knows what was said there so far. What you write here stays here.`));
   if (saved) drawSaved(saved);
-  $("title").textContent = $("to-chat").textContent = folder ? leaf(folder) : "Chat";
-  $("where").textContent = folder ? `${folder} · On this computer only` : "On this computer only";
-  $("text").placeholder = folder ? "Ask about the folder, or say what to change" : "Ask anything";
+  named();
   show("thread");
   busy(true, `Getting ${nameOf(model)} ready`);
   $("stop").hidden = true;
@@ -512,7 +532,7 @@ async function openThread(folder, keep = false, saved = null) {
   try {
     if (!(await ready)) throw "The model did not start. Choose another one under Models.";
     if (mine !== turn) return;
-    got = await invoke("open_thread", { folder, keep, id: saved?.id ?? null });
+    got = await invoke("open_thread", { start });
   } catch (e) {
     if (mine !== turn) return;
     busy(false);
@@ -521,21 +541,34 @@ async function openThread(folder, keep = false, saved = null) {
     return;
   }
   if (mine !== turn) return;
-  thread.tools = got.tools;
+  Object.assign(thread, { folder: got.folder, sources: got.sources, mode: got.mode, parent: got.parent, tools: got.tools, missing: got.missing });
   opened = got.id;
+  named();
+  drawTabs();
   if (keep) {
-    add(el("p", "note", `Now using ${nameOf(model)}. ${model === APPLE ? "It remembers less, so it works from the latest part of this thread." : "The thread carries on from here."}`));
+    add(el("p", "note", note ?? `Now using ${nameOf(model)}. ${model === APPLE ? "It remembers less, so it works from the latest part of this thread." : "The thread carries on from here."}`));
   }
-  if (got.missing) add(el("p", "note", "The folder of this thread is not there any more, so here Kothar can only chat."));
-  else if (folder && !got.tools) chatOnly(folder);
+  for (const s of got.said) add(el("p", "note", s));
+  if (got.missing) add(el("p", "note", "The folder of this thread is not there any more, so Kothar can't work in it."));
+  else if (got.folder && !got.tools) chatOnly(got.folder);
   if (got.undo) offerUndo();
-  const fresh = folder && got.tools && got.questions.length && !chat.querySelector(".user");
+  const fresh = got.folder && got.tools && got.questions.length && !chat.querySelector(".user") && !got.parent && (!keep || again);
   if (fresh) getting = introduce(mine, got.questions);
   else {
     busy(false);
     skillIdeas();
   }
   look().catch(() => {}); // For the list of recent folders.
+}
+
+/** The names of the open thread and its folder, wherever they are shown. */
+function named() {
+  const { folder, sources } = thread;
+  $("title").textContent = $("to-chat").textContent = folder ? leaf(folder) : "Chat";
+  $("where").textContent = folder ? `${folder} · On this computer only` : "On this computer only";
+  $("text").placeholder = folder ? "Ask about the folder, or say what to change" : sources.length ? "Ask about what you added" : "Ask anything";
+  drawMode();
+  drawContext();
 }
 
 /** This model cannot open files, so offer one that can. */
@@ -566,12 +599,15 @@ async function introduce(mine, questions) {
   if (!on.length) for (const t of questions) idea(t);
   skillIdeas();
   busy(false);
+  addWaiting();
 }
 
 /** Something to say, as a button. One that ends in ":" waits for more words. */
 function idea(text, skill) {
   const row = $("ideas") ?? add(Object.assign(el("div", "row"), { id: "ideas" }));
-  const b = button(text.endsWith(":") ? text.replace(/:$/, "…") : text, "soft", () => {
+  const shown = text.endsWith(":") ? text.replace(/:$/, "…") : text;
+  if ([...row.children].some((b) => b.textContent === shown)) return;
+  const b = button(shown, "soft", () => {
     $("text").value = text.endsWith(":") ? `${text} ` : text;
     if (!text.endsWith(":")) return $("composer").requestSubmit();
     $("text").oninput();
@@ -584,14 +620,15 @@ function idea(text, skill) {
 
 $("open-project").onclick = async () => {
   const dir = await open({ directory: true, title: "Project folder" });
-  if (dir) openThread(dir);
+  if (dir) openThread({ folder: dir });
 };
-$("just-chat").onclick = () => openThread(null);
+$("just-chat").onclick = () => openThread({});
 $("to-home").onclick = $("new").onclick = () => show("home");
 $("to-chat").onclick = () => show("thread");
 $("to-models").onclick = () => show("models");
 $("to-threads").onclick = () => show("threads");
 startSkills();
+startContext();
 
 function add(node) {
   chat.append(node);
@@ -747,6 +784,7 @@ function mapClear() {
 /** Another model has not seen what the last one had in its memory. */
 function mapNewModel() {
   memory = null;
+  held = new Map();
   $("memory").hidden = true;
   forgotten(trees);
 }
@@ -862,11 +900,12 @@ function mapMemory({ used, size }) {
   $("memory").hidden = !used;
   $("memory-text").textContent = `Model's memory: ${used.toLocaleString()} of ${size.toLocaleString()} tokens, ${full}% full`;
   $("memory").querySelector("i").style.width = `${Math.max(full, 1)}%`;
+  if (panel() === "context") drawParts();
 }
 
 /** Follows the newest step, unless the user looks at something else. */
 function mapDown(node) {
-  if ($("map").hidden || $("map").matches(":hover") || $("map").contains(document.activeElement)) return;
+  if ($("map").hidden || $("map-box").hidden || $("map").matches(":hover") || $("map").contains(document.activeElement)) return;
   node.scrollIntoView({ block: "nearest" });
 }
 
@@ -878,15 +917,6 @@ setInterval(() => {
     if (small) small.textContent = stepNote(s);
   }
 }, 1000);
-
-function showMap(on) {
-  $("map").hidden = !on;
-  $("to-map").setAttribute("aria-pressed", on);
-  localStorage.setItem("map", on ? "open" : "closed");
-}
-$("to-map").onclick = () => showMap($("map").hidden);
-$("map-close").onclick = () => { showMap(false); $("to-map").focus(); };
-showMap((localStorage.getItem("map") ?? (window.innerWidth > 980 ? "open" : "closed")) === "open");
 
 /** One thing that happened, from the model now or from a saved thread. */
 function hear(e) {
@@ -907,6 +937,16 @@ function hear(e) {
     bubble = null;
     const about = did[e.name.replace("kothar__", "")]?.(e.args);
     if (about) add(el("div", "step", about));
+    if (e.name.endsWith("read_file") && e.args?.path) {
+      looked.add(short(e.args.path));
+      if (panel() === "context") drawContext();
+    }
+  } else if (e.type === "auto") {
+    bubble = null;
+    changedAlone(e.proposal);
+  } else if (e.type === "context") {
+    held = new Map(e.held.map((h) => [h.path, h]));
+    drawContext();
   } else if (e.type === "ask") {
     ask(e);
   }
@@ -950,7 +990,10 @@ $("composer").onsubmit = async (ev) => {
   if (mine !== turn) return; // Another model or thread took over.
   for (const n of chat.querySelectorAll(".ask .row")) n.closest(".ask").remove();
   if (files) offerUndo();
+  offerPlan();
   busy(false);
+  drawTabs();
+  addWaiting();
 };
 $("stop").onclick = () => invoke("stop").catch(problem);
 

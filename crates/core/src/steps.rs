@@ -173,10 +173,19 @@ impl Steps {
     }
 
     pub fn decided(&self, step: u64, allowed: bool) {
+        self.settle(step, allowed, if allowed { "You allowed it" } else { "You did not allow it" });
+    }
+
+    /// The Auto mode went ahead.
+    pub fn by_itself(&self, step: u64) {
+        self.settle(step, true, "Allowed by the Auto mode");
+    }
+
+    fn settle(&self, step: u64, allowed: bool, title: &str) {
         self.with(|i, emit| {
             i.change_step(emit, step, |s| {
                 s.state = if allowed { State::Done } else { State::Failed };
-                s.title = if allowed { "You allowed it" } else { "You did not allow it" }.into();
+                s.title = title.into();
             });
             let tool = i.steps.iter().find(|s| s.id == step).and_then(|s| s.parent);
             if let (Some(t), true) = (tool, allowed) {

@@ -7,7 +7,7 @@ metadata:
   kothar-group: Research
   kothar-access: "read"
   kothar-try: "What is different between these two files?"
-  kothar-reads: files
+  kothar-reads: two files
 ---
 Go through both files line by line before you answer. A line that is only in one of them is a difference too.
 

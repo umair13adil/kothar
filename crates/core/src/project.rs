@@ -6,7 +6,7 @@
 
 use crate::{documents, tools};
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 /// About 3,000 tokens. Everything here is read before the first answer.
@@ -238,10 +238,32 @@ pub fn understood(question: &str) -> String {
 
 /// The places in the project that have most to do with a question, so that the
 /// model starts from the code and not from a guess. Empty if nothing stands out.
-pub fn related(root: &Path, question: &str) -> String {
+/// If it will `change` files, only where to look.
+pub fn related(root: &Path, question: &str, change: bool) -> String {
     if let Some(papers) = all_papers(root, question) {
         return papers;
     }
+    let files: Vec<_> = tools::files(root).into_iter().map(|f| (f.clone(), root.join(f))).collect();
+    search(&files, question, Some(root), change)
+}
+
+/// The same for files from different places, each with the name that the model
+/// knows it by.
+pub(crate) fn places(files: &[(String, PathBuf)], question: &str) -> String {
+    search(files, question, None, false)
+}
+
+/// Puts the name of a source in front of the names in what was found.
+pub(crate) fn prefixed(found: &str, name: &str) -> String {
+    let line = |l: &str| match l.strip_prefix("--- ") {
+        Some(rest) if l.ends_with(" ---") => format!("--- {name}/{rest}\n"),
+        _ => format!("{l}\n"),
+    };
+    found.lines().map(line).collect()
+}
+
+/// With `only_where`, it names the places and leaves out the text.
+fn search(all: &[(String, PathBuf)], question: &str, root: Option<&Path>, only_where: bool) -> String {
     let words = keywords(question);
     let lower = question.to_lowercase();
     let deep = lower.split(|c: char| !c.is_alphanumeric()).any(|w| DEEP.contains(&w));
@@ -250,19 +272,18 @@ pub fn related(root: &Path, question: &str) -> String {
         return String::new();
     }
     if words.is_empty() {
-        return where_it_starts(root, window);
+        return root.map_or(String::new(), |r| where_it_starts(r, window));
     }
     let mut left = 30_000_000u64; // Bytes to look through at most, to stay quick.
     let mut files = Vec::new();
-    for name in tools::files(root) {
+    for (name, path) in all {
         let lower = name.to_lowercase();
         if lower.ends_with(".lock") || lower.contains("package-lock") || lower.ends_with(".svg") || lower.contains(".min.") {
             continue;
         }
-        let path = root.join(&name);
         let size = path.metadata().map_or(u64::MAX, |m| m.len());
-        let text = if documents::is_document(&name) {
-            documents::known_text(&path)
+        let text = if documents::is_document(&path.to_string_lossy()) {
+            documents::known_text(path)
         } else if size > 400_000 || size > left {
             None
         } else {
@@ -309,7 +330,7 @@ pub fn related(root: &Path, question: &str) -> String {
     places.sort_by(|a, b| b.0.total_cmp(&a.0));
     let top = places.first().map_or(0.0, |p| p.0);
     let mut out = String::new();
-    if asks_for_a_change(question) {
+    if only_where {
         // Only where to look. It has to read the file before it changes it.
         for (_, name, start, _) in places.iter().take_while(|p| p.0 > top * 0.5).take(MAX_PLACES) {
             out += &format!("{name}, near line {}\n", start + 1);
@@ -328,7 +349,7 @@ const MAX_PAPERS: usize = 9_000;
 /// For a question about a folder of invoices and the like: every one of them.
 /// A search by words misses the invoice that is in another language, and the
 /// user pays too late. `None` if the question is about something else.
-fn all_papers(root: &Path, question: &str) -> Option<String> {
+pub(crate) fn all_papers(root: &Path, question: &str) -> Option<String> {
     let files = tools::files(root);
     let words = keywords(question);
     let polite = ["thank", "thanks", "hello", "okay", "great", "good", "nice", "yes"];
@@ -425,6 +446,24 @@ pub fn contents(root: &Path, question: &str) -> String {
         out += &format!("Not shown here: {}{}\n", left.join(", "), if more > 0 { format!(" and {more} more") } else { String::new() });
     }
     out
+}
+
+/// For two files, the lines that are only in one of them. A small model reads
+/// over a line that is missing. Empty if they have little in common.
+pub fn only_in_one(files: &[(String, String)]) -> String {
+    let [a, b] = files else { return String::new() };
+    let lines = |t: &str| t.lines().map(str::trim).filter(|l| !l.is_empty()).map(str::to_owned).collect::<Vec<_>>();
+    let (one, two) = (lines(&a.1), lines(&b.1));
+    let only = |x: &[String], y: &[String]| x.iter().filter(|l| !y.contains(l)).map(|l| format!("- {l}\n")).collect::<String>();
+    if !one.iter().any(|l| two.contains(l)) {
+        return String::new();
+    }
+    let (left, right) = (only(&one, &two), only(&two, &one));
+    let show = |t: String| if t.is_empty() { "- none\n".into() } else { cut(&t, 3_000) };
+    format!(
+        "The app compared the two files. All other lines are the same. Mention each of these lines, also one that is gone without a new one.\nOnly in {}:\n{}\nOnly in {}:\n{}\n",
+        a.0, show(left), b.0, show(right)
+    )
 }
 
 /// The paper itself says that it was paid. Small models read over it.
@@ -574,7 +613,7 @@ fn languages(files: &[String]) -> String {
 }
 
 /// Files at the top, and folders two levels down with how many files they hold.
-fn outline(files: &[String]) -> String {
+pub(crate) fn outline(files: &[String]) -> String {
     let mut lines = BTreeMap::<String, usize>::new();
     for f in files {
         let parts: Vec<_> = f.split('/').collect();
@@ -614,7 +653,7 @@ fn code_files(files: &[String]) -> String {
 }
 
 /// The start of a text, up to a whole line.
-fn cut(text: &str, max: usize) -> String {
+pub(crate) fn cut(text: &str, max: usize) -> String {
     if text.len() <= max {
         return text.into();
     }
@@ -666,6 +705,8 @@ mod tests {
         let root = tools::canonical_root(t.path()).unwrap();
         let all = contents(&root, "What is different?");
         assert!(all.contains("Transport is") && all.contains("--- b.md ---") && !all.contains("code") && all.len() < MAX_PAPERS * 2);
+        let two = |b: &str| only_in_one(&[("a".into(), "Offer\nPrice: 4\nTransport\n".into()), ("b".into(), b.into())]);
+        assert!(two("Offer\nPrice: 5\n").contains("Only in a:\n- Price: 4\n- Transport\n") && two("Something else").is_empty());
         assert_eq!(contents(&root, "Look at A.txt please"), "--- a.txt ---\nTransport is included.\n");
         assert_eq!(parts(&all).len(), 3);
     }
@@ -695,14 +736,14 @@ mod tests {
             ("src/other.py", "print('hello')\n"),
         ]);
         let root = tools::canonical_root(t.path()).unwrap();
-        let r = related(&root, "Where is the tax on an invoice calculated?");
+        let r = related(&root, "Where is the tax on an invoice calculated?", false);
         assert!(r.starts_with("--- src/tax.py, from line 1 ---") && !r.contains("dates.py"), "{r}");
-        assert_eq!(related(&root, "What is this project about?"), "");
-        assert_eq!(related(&root, "Thanks!"), "");
-        assert_eq!(related(&root, INTRODUCE), "");
+        assert_eq!(related(&root, "What is this project about?", false), "");
+        assert_eq!(related(&root, "Thanks!", false), "");
+        assert_eq!(related(&root, INTRODUCE, false), "");
         assert!(asks_for_a_change("Please rename a.txt to b.txt") && !asks_for_a_change("How do I add a page?"));
         let (t, _) = project(&[("tests.txt", "x"), ("util.py", "def add(a, b):\n    return a - b\n")]);
-        let r = related(&tools::canonical_root(t.path()).unwrap(), "Find a bug and suggest a fix");
+        let r = related(&tools::canonical_root(t.path()).unwrap(), "Find a bug and suggest a fix", false);
         assert!(r.contains("return a - b"), "{r}");
     }
 
@@ -719,7 +760,7 @@ mod tests {
             ("costs.csv", "day,amount\nMon,3\n"),
         ]);
         let root = tools::canonical_root(t.path()).unwrap();
-        let r = related(&root, "What do I still have to pay, and by when?");
+        let r = related(&root, "What do I still have to pay, and by when?", false);
         for want in ["89.00 GBP", "318,20 EUR", "- invoice-bad.pdf: ", "- invoice-old.pages: ", "3 in all", "for these:\n--- lindholm.txt", "a table and not an invoice"] {
             assert!(r.contains(want), "{want} is missing in {r}");
         }
@@ -727,8 +768,8 @@ mod tests {
         let note = unread_note(&r).unwrap();
         assert!(note.contains(": invoice-bad.pdf, invoice-old.pages, receipt-b.pages. They"), "{note}");
         assert_eq!(unread_note("nothing"), None);
-        assert!(!related(&root, "What does rechnung-17 say?").contains("in all"));
-        assert_eq!(related(&root, "Thanks!"), "");
+        assert!(!related(&root, "What does rechnung-17 say?", false).contains("in all"));
+        assert_eq!(related(&root, "Thanks!", false), "");
     }
 
     #[test]

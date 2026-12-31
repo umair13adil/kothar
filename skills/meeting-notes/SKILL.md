@@ -13,6 +13,7 @@ Turn notes or a transcript into three short parts, in this order: Decisions, Nex
 
 - A decision is something the people agreed on. An idea that was only talked about is not one.
 - Each next step has who does it, what, and by when. If the notes do not say who or when, write "nobody named" or "no date".
+- An open question is one that nobody answered. Put it only there. Who asks it does not take it on, so it is not a next step.
 - Use only what is in the notes. Do not add advice.
 - Leave out a part that has nothing in it.
 

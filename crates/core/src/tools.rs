@@ -1,13 +1,14 @@
 //! The tools the agent works with, served over MCP on stdin and stdout.
 //!
 //! Kothar brings its own instead of using goose's, for three reasons: every
-//! path is checked against the thread's folder, the approval card can work out
+//! path is checked against what the chat can reach (`sources.rs`), the approval card can work out
 //! the exact change beforehand with the same code that makes it, and any other
 //! agent that speaks ACP gets the same tools and the same limits.
 
 use crate::approvals::Approvals;
 use crate::documents;
-use anyhow::{bail, Context, Result};
+use crate::sources::Reach;
+use anyhow::{bail, ensure, Context, Result};
 use serde_json::{json, Value};
 use std::io::{BufRead, Write};
 use std::path::{Component, Path, PathBuf};
@@ -160,20 +161,33 @@ pub fn plan(root: &Path, tool: &str, args: &Value) -> Result<Vec<Change>> {
     }
 }
 
-pub fn call(root: &Path, approvals: &Approvals, tool: &str, args: &Value) -> Result<String> {
+pub fn call(reach: &Reach, approvals: &Approvals, tool: &str, args: &Value) -> Result<String> {
     match tool {
         "list_files" => {
-            let dir = inside(root, args["path"].as_str().unwrap_or("."))?;
-            let out = list(root, &dir);
+            if let Some(given) = args["path"].as_str().filter(|p| !matches!(*p, "" | "." | "/")) {
+                let dir = reach.find(given)?;
+                let out = list(&reach.root, &dir);
+                return Ok(if out.is_empty() { "There are no files in it.".into() } else { out.iter().map(|l| known_as(reach, l)).collect::<Vec<_>>().join("\n") });
+            }
+            let mut out = if reach.works { list(&reach.root, &reach.root) } else { Vec::new() };
+            for s in &reach.sources {
+                out.push(match s.folder {
+                    true => format!("{}/ (for reading, {} files. Call list_files with this path to see them)", s.name, files(&s.path).len()),
+                    false => format!("{} (for reading)", s.name),
+                });
+            }
             Ok(if out.is_empty() { "The folder is empty.".into() } else { out.join("\n") })
         }
         "search_files" => {
-            let dir = inside(root, args["path"].as_str().unwrap_or("."))?;
-            search(root, &dir, text_arg(args, "text")?)
+            let dirs = match args["path"].as_str().filter(|p| !matches!(*p, "" | "." | "/")) {
+                Some(given) => vec![reach.find(given)?],
+                None => reach.works.then(|| reach.root.clone()).into_iter().chain(reach.sources.iter().map(|s| s.path.clone())).collect(),
+            };
+            search(reach, &dirs, text_arg(args, "text")?)
         }
         "read_file" => {
             let given = text_arg(args, "path")?;
-            let path = inside(root, given)?;
+            let path = reach.find(given)?;
             if documents::is_document(given) && path.is_file() {
                 let from = line_number(&args["from_line"]);
                 return Ok(part(&documents::text(&path)?, from));
@@ -185,7 +199,7 @@ pub fn call(root: &Path, approvals: &Approvals, tool: &str, args: &Value) -> Res
             Ok(part(&text, line_number(&args["from_line"])))
         }
         "write_file" | "edit_file" => {
-            let changes = plan(root, tool, args)?;
+            let changes = reach.plan(tool, args)?;
             need_approval(approvals, tool, args, &changes)?;
             for c in changes {
                 if let Some(dir) = c.path.parent() {
@@ -196,7 +210,7 @@ pub fn call(root: &Path, approvals: &Approvals, tool: &str, args: &Value) -> Res
             Ok("Done.".into())
         }
         "move_file" => {
-            let c = plan(root, tool, args)?;
+            let c = reach.plan(tool, args)?;
             need_approval(approvals, tool, args, &c)?;
             if let Some(dir) = c[1].path.parent() {
                 std::fs::create_dir_all(dir)?;
@@ -206,8 +220,10 @@ pub fn call(root: &Path, approvals: &Approvals, tool: &str, args: &Value) -> Res
         }
         "run_command" => {
             let command = text_arg(args, "command")?;
+            ensure!(reach.works, crate::sources::NO_FOLDER);
             need_approval(approvals, tool, args, &[])?;
-            let out = crate::sandbox::run(root, command, COMMAND_SECS)?;
+            // Commands see the project folder, and none of the sources.
+            let out = crate::sandbox::run(&reach.root, command, COMMAND_SECS)?;
             let mut text = out.text;
             if text.len() > MAX_READ {
                 let mut start = text.len() - MAX_READ;
@@ -234,6 +250,9 @@ fn line_number(from: &Value) -> usize {
 
 fn need_approval(approvals: &Approvals, tool: &str, args: &Value, changes: &[Change]) -> Result<()> {
     if !approvals.use_up(tool, args, changes) {
+        if let Some(why) = approvals.why_not() {
+            bail!("{why}");
+        }
         bail!("the user has not approved this, or the file changed since. Try again");
     }
     Ok(())
@@ -242,6 +261,11 @@ fn need_approval(approvals: &Approvals, tool: &str, args: &Value, changes: &[Cha
 /// The files worth showing: not what .gitignore names, nor what tools make.
 /// Links are not followed.
 fn walk(dir: &Path) -> impl Iterator<Item = ignore::DirEntry> {
+    ignore_first(dir, true)
+}
+
+/// Without the folder itself, or with it if it is a file.
+fn ignore_first(dir: &Path, skip: bool) -> impl Iterator<Item = ignore::DirEntry> {
     ignore::WalkBuilder::new(dir)
         .hidden(false)
         .require_git(false)
@@ -256,7 +280,7 @@ fn walk(dir: &Path) -> impl Iterator<Item = ignore::DirEntry> {
         })
         .build()
         .flatten()
-        .skip(1) // The folder itself.
+        .skip(usize::from(skip))
 }
 
 /// All files worth showing, as paths from `root` with "/" between folders.
@@ -303,18 +327,30 @@ fn list(root: &Path, dir: &Path) -> Vec<String> {
     out
 }
 
-fn search(root: &Path, dir: &Path, text: &str) -> Result<String> {
+/// A path as the model writes it, also in a source.
+fn known_as(reach: &Reach, path: &str) -> String {
+    for s in &reach.sources {
+        let base = shown(Path::new(""), &s.path);
+        if let Some(rest) = path.strip_prefix(&base).filter(|r| r.is_empty() || r.starts_with('/')) {
+            return format!("{}{rest}", s.name);
+        }
+    }
+    path.into()
+}
+
+fn search(reach: &Reach, places: &[PathBuf], text: &str) -> Result<String> {
     let want = text.trim().to_lowercase();
     if want.is_empty() {
         bail!("\"text\" is empty");
     }
     let mut out = Vec::new();
     let (start, mut left_out) = (Instant::now(), 0);
-    for e in walk(dir) {
+    let all = places.iter().flat_map(|p| ignore_first(p, p.is_dir()));
+    for e in all {
         if !e.file_type().is_some_and(|t| t.is_file()) {
             continue;
         }
-        let name = shown(root, e.path());
+        let name = known_as(reach, &shown(&reach.root, e.path()));
         let document = documents::is_document(&name);
         if !document && e.metadata().map_or(true, |m| m.len() > MAX_SEARCHED) {
             continue;
@@ -373,7 +409,7 @@ fn part(text: &str, from: usize) -> String {
     out
 }
 
-fn definitions(commands: bool) -> Value {
+fn definitions(reach: &Reach, commands: bool) -> Value {
     let tool = |name: &str, about: &str, fields: &[(&str, &str)], required: &[&str], read: bool| {
         let props: serde_json::Map<String, Value> = fields
             .iter()
@@ -418,7 +454,9 @@ fn definitions(commands: bool) -> Value {
         ),
         tool("move_file", "Rename or move a file.", &[("from", "File now"), ("to", "New path")], &["from", "to"], false),
     ];
-    if commands {
+    if !reach.works {
+        list.truncate(3); // Nothing here can change.
+    } else if commands {
         let about = if cfg!(windows) {
             "Run a Windows cmd.exe command in the folder. It has no internet access."
         } else {
@@ -430,8 +468,8 @@ fn definitions(commands: bool) -> Value {
 }
 
 /// Answers MCP requests until the input closes.
-pub fn serve_stdio(root: &Path, approvals: &Path) -> Result<()> {
-    let root = canonical_root(root)?;
+pub fn serve_stdio(reach: &Path, approvals: &Path) -> Result<()> {
+    let reach: Reach = serde_json::from_slice(&std::fs::read(reach)?)?;
     let approvals = Approvals(approvals.to_owned());
     // Without a working sandbox there are no commands, only approved edits.
     let commands = match crate::sandbox::check() {
@@ -457,13 +495,13 @@ pub fn serve_stdio(root: &Path, approvals: &Path) -> Result<()> {
                 "serverInfo": { "name": "kothar", "version": env!("CARGO_PKG_VERSION") },
             })),
             "ping" => Ok(json!({})),
-            "tools/list" => Ok(json!({ "tools": definitions(commands) })),
+            "tools/list" => Ok(json!({ "tools": definitions(&reach, commands) })),
             "tools/call" => {
                 let name = params["name"].as_str().unwrap_or("");
                 let (text, failed) = if name == "run_command" && !commands {
                     ("Commands are not available on this computer.".into(), true)
                 } else {
-                    match call(&root, &approvals, name, &params["arguments"]) {
+                    match call(&reach, &approvals, name, &params["arguments"]) {
                         Ok(t) => (t, false),
                         Err(e) => (format!("{e:#}"), true),
                     }
@@ -485,6 +523,10 @@ pub fn serve_stdio(root: &Path, approvals: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn call(root: &Path, approvals: &Approvals, tool: &str, args: &Value) -> Result<String> {
+        super::call(&Reach::project(root.to_owned()), approvals, tool, args)
+    }
 
     fn folder() -> (tempfile::TempDir, PathBuf) {
         let t = tempfile::tempdir().unwrap();
@@ -591,7 +633,7 @@ mod tests {
             std::fs::create_dir_all(p.parent().unwrap()).unwrap();
             std::fs::write(p, text).unwrap();
         }
-        let found = search(&root, &root, "greet").unwrap();
+        let found = search(&Reach::project(root.clone()), &[root.clone()], "greet").unwrap();
         assert_eq!(found, "src/lib/greet.rs (the file's name)\nsrc/lib/greet.rs:1: pub fn Greet() {}\nsrc/main.rs:2: greet();");
         assert_eq!(list(&root, &root), [".gitignore", "src/", "src/lib/", "src/lib/greet.rs", "src/main.rs"]);
         for i in 0..MAX_LISTED {
@@ -610,6 +652,27 @@ mod tests {
         assert_eq!(part("a\r\nb", 1), "a\r\nb");
         assert!(part(&"x".repeat(100_000), 1).len() < MAX_READ);
         assert!(part("a\n", 9).contains("only 1 lines"));
+    }
+
+    #[test]
+    fn sources_are_listed_searched_and_read_by_name() {
+        let (t, root) = folder();
+        let base = root.parent().unwrap();
+        std::fs::create_dir(base.join("book")).unwrap();
+        std::fs::write(base.join("book/fees.md"), "The fee is 40").unwrap();
+        std::fs::write(base.join("memo.txt"), "No fee in May").unwrap();
+        std::fs::write(root.join("a.txt"), "fee").unwrap();
+        let mut reach = Reach { root: root.clone(), works: true, sources: crate::sources::named(None, &[base.join("book"), base.join("memo.txt")]) };
+        let none = Approvals::fresh(t.path().join("approvals")).unwrap();
+        let ask = |r: &Reach, tool: &str, args: Value| super::call(r, &none, tool, &args).unwrap();
+        assert!(ask(&reach, "list_files", json!({})).starts_with("a.txt\n@book/ (for reading, 1 files."));
+        assert_eq!(ask(&reach, "list_files", json!({ "path": "@book" })), "@book/fees.md");
+        assert_eq!(ask(&reach, "search_files", json!({ "text": "fee is" })), "@book/fees.md:1: The fee is 40");
+        assert_eq!(ask(&reach, "search_files", json!({ "text": "fee" })).lines().count(), 4);
+        assert_eq!(ask(&reach, "search_files", json!({ "text": "may", "path": "@memo.txt" })), "@memo.txt:1: No fee in May");
+        assert_eq!(ask(&reach, "read_file", json!({ "path": "@memo.txt" })), "No fee in May");
+        reach.sources.clear();
+        assert!(super::call(&reach, &none, "read_file", &json!({ "path": base.join("memo.txt") })).is_err(), "taken away");
     }
 
     #[test]

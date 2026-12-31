@@ -67,6 +67,9 @@ pub struct Skill {
     /// The job needs the text of the files, so Kothar gives it to the model.
     #[serde(skip)]
     pub reads: bool,
+    /// The job is to compare two files, and Kothar can find the lines that differ.
+    #[serde(skip)]
+    pub compares: bool,
     /// The user added it from a folder or link. Nobody reviewed it.
     pub own: bool,
     /// What the model is told.
@@ -137,12 +140,15 @@ pub fn chosen(own: &Path, ids: &[String]) -> Vec<Skill> {
     all(own).into_iter().filter(|s| ids.contains(&s.id)).collect()
 }
 
-/// What the agent may do with these skills on: what any of them may.
-pub fn access(on: &[Skill]) -> Access {
-    if on.is_empty() {
+/// What the agent may do with these skills on, for this message: what any
+/// skill at work may. If none of them has to do with it, they set no limit,
+/// or a skill that only reads would stand in the way of all other work.
+pub fn access(on: &[Skill], asked: &str) -> Access {
+    let at_work: Vec<&Skill> = on.iter().filter(|s| s.fits(asked)).collect();
+    if at_work.is_empty() {
         return Access::ALL;
     }
-    let any = |f: fn(&Access) -> bool| on.iter().any(|s| f(&s.access));
+    let any = |f: fn(&Access) -> bool| at_work.iter().any(|s| f(&s.access));
     Access { change: any(|a| a.change), rename: any(|a| a.rename), create: any(|a| a.create), commands: any(|a| a.commands) }
 }
 
@@ -169,7 +175,7 @@ pub fn brief(on: &[Skill], asked: &str, known: &mut Vec<String>, tools: bool) ->
         let left = if on.is_empty() { "Work as always again".into() } else { format!("The only special jobs now are {}", titles(&all)) };
         out.push(("A skill was turned off".into(), format!("{left}. Forget how to do the other jobs.\n")));
     }
-    let access = access(on);
+    let access = access(on, asked);
     if tools && access != Access::ALL {
         out.push((
             "What the skills may do".into(),
@@ -222,7 +228,8 @@ fn parse(text: &str, own: bool) -> Result<Skill> {
         access,
         start: get("kothar-try").chars().take(120).collect(),
         tool: if own { String::new() } else { get("kothar-tool") },
-        reads: !own && get("kothar-reads") == "files",
+        reads: !own && !get("kothar-reads").is_empty(),
+        compares: !own && get("kothar-reads") == "two files",
         own,
         text: body.into(),
     })
@@ -477,10 +484,11 @@ mod tests {
         assert!(!second.contains(&review.text) && second.contains("Go on to do") && second.contains(&tests.text) && !second.contains("only read files."));
         assert!(text(brief(&[], "Hi", &mut known, true)).contains("Work as always"));
         assert!(known.is_empty());
-        assert_eq!(access(&[review]), Access::default());
+        assert_eq!(access(std::slice::from_ref(&review), "Look at a.py"), Access::default());
+        assert_eq!(access(&[review], "Rename a.txt to b.txt"), Access::ALL, "not its job");
         let names = one("file-namer");
         assert_eq!(names.access, Access { rename: true, ..Default::default() });
-        assert_eq!(access(&[names, one("table-maker")]), Access { rename: true, create: true, ..Default::default() });
-        assert_eq!(access(&[]), Access::ALL);
+        assert_eq!(access(&[names, one("table-maker")], "Go through the files"), Access { rename: true, create: true, ..Default::default() });
+        assert_eq!(access(&[], "Hi"), Access::ALL);
     }
 }

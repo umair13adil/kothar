@@ -3,10 +3,11 @@
 //! command in [`Agent::start`].
 
 use crate::approvals::Approvals;
-use crate::policy::{decide, Decision, Proposal};
+use crate::policy::{decide, Decision, Mode, No, Proposal};
 use crate::process::hide_console;
 use crate::skills::{self, Access, Skill};
 use crate::source::Endpoint;
+use crate::sources::{Held, Reach, Source, Sources};
 use crate::steps::{Step, Steps};
 use crate::undo::Undo;
 use anyhow::{bail, Context, Result};
@@ -15,7 +16,7 @@ use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{channel, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -27,6 +28,8 @@ pub trait Chat: Send + Sync {
     /// ones that are on for this message.
     fn prompt(&self, earlier: &str, skills: &[Skill], text: &str) -> Result<()>;
     fn cancel(&self) -> Result<()>;
+    /// Counts from now on, also for an answer that is on its way.
+    fn set_mode(&self, _mode: Mode) {}
     /// Stops it, also while it is working. Safe to call twice.
     fn close(&self);
     fn answer(&self, _id: u64, _allow: bool) -> Result<()> {
@@ -40,7 +43,12 @@ pub struct AgentConfig {
     pub goose: PathBuf,
     /// Settings, sessions and logs of this agent. Not the user's own goose.
     pub home: PathBuf,
-    pub folder: PathBuf,
+    /// The project folder. Without one, the agent works in an empty folder and
+    /// can only read the sources.
+    pub folder: Option<PathBuf>,
+    /// What the user added for reading.
+    pub sources: Vec<Source>,
+    pub mode: Mode,
     pub endpoint: Endpoint,
     pub model: String,
     pub context: u32,
@@ -60,6 +68,10 @@ pub enum Event {
     Note { text: String },
     /// A tool the agent used, for the activity line.
     Tool { name: String, args: Value },
+    /// A change that the Auto mode made without a question.
+    Auto { proposal: Proposal },
+    /// What the model has of the user's sources in its memory.
+    Context { held: Vec<Held> },
     /// Needs an answer through [`Agent::answer`].
     Ask { id: u64, proposal: Proposal },
     /// A step for the map: new, or with something changed.
@@ -84,7 +96,7 @@ struct Turn {
     said: String,
     /// A change or command was put to the user, or the user stopped it.
     acted: bool,
-    /// Something the skills may not do was tried, and the user knows.
+    /// Something this chat may not do was tried, and the user knows.
     refused: bool,
     /// The user said no, or stopped it.
     stopped: bool,
@@ -92,7 +104,13 @@ struct Turn {
     last: String,
     /// Changes that did not fit the file, to notice a model that goes in circles.
     failed: Vec<Value>,
+    /// Changes that the Auto mode made.
+    auto: usize,
 }
+
+/// After so many changes in one turn, the Auto mode asks again. A small model
+/// can lose its way.
+const MAX_AUTO: usize = 25;
 
 impl Turn {
     /// The model says it changed something, or tried to, and nothing came of it.
@@ -108,7 +126,12 @@ impl Turn {
 
 struct Shared {
     turn: Mutex<Turn>,
-    root: PathBuf,
+    reach: Reach,
+    mode: Mutex<Mode>,
+    /// Tokens in the model's memory, to notice when old parts were cut.
+    used: AtomicU64,
+    /// Old parts were cut, and the sources may be among them.
+    cut: AtomicBool,
     approvals: Approvals,
     stdin: Mutex<Option<ChildStdin>>,
     replies: Mutex<HashMap<u64, Sender<Result<Value>>>>,
@@ -129,6 +152,7 @@ pub struct Agent {
     session: String,
     /// Skills this model was told about, by id.
     known: Mutex<Vec<String>>,
+    sources: Mutex<Sources>,
     /// It works in a folder, and does not only chat.
     tools: bool,
     home: PathBuf,
@@ -149,14 +173,23 @@ When the user asks a question
 - Start with the answer, in two to five sentences or at most five points. No introduction, and no offer to help at the end.
 - Say what things do and why they matter. Do not go through the folders or files one by one.
 
-Paths are relative to the folder.
+Paths are relative to the folder. A path that starts with @ is something the user added for reading only.
+";
+
+const READ_PROMPT: &str = "\
+You are Kothar, an assistant on the user's own computer. The user added files or folders to this chat, and you can read them with tools. Their names start with @.
+
+- Answer from what is in them. Say only what you saw there, and name the file it is from.
+- If you have not seen it, find it with search_files and open it with read_file. Do not guess. If it is not there, say so.
+- Start with the answer, and keep it short unless the user wants more.
+- You cannot change or make files in this chat. Write what the user asks for in your answer.
 ";
 
 const CHAT_PROMPT: &str = "\
 You are Kothar, a friendly assistant that runs on the user's own computer.
 
 - Start with the answer, and keep it short unless the user wants more. Write code in full when asked for it.
-- You cannot see files or run programs in this chat. If the user wants that, tell them to open a project folder in Kothar.
+- You cannot see files or run programs in this chat. If the user wants that, tell them to add a file or folder under Context.
 ";
 
 const HOME: &str = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
@@ -214,17 +247,25 @@ fn forget(home: &Path) {
 
 impl Agent {
     pub fn start(cfg: &AgentConfig, on_event: impl Fn(Event) + Send + Sync + 'static) -> Result<Self> {
-        let root = crate::tools::canonical_root(&cfg.folder)?;
-        if cfg.tools {
-            crate::project::read_ahead(&root);
+        let empty = cfg.home.join("home");
+        std::fs::create_dir_all(&empty)?;
+        let works = cfg.tools && cfg.folder.is_some();
+        let root = crate::tools::canonical_root(cfg.folder.as_ref().filter(|_| works).unwrap_or(&empty))?;
+        for folder in works.then_some(&root).into_iter().chain(cfg.sources.iter().filter(|s| s.folder).map(|s| &s.path)) {
+            crate::project::read_ahead(folder);
         }
-        let prompt = if cfg.tools { project_prompt(&root) } else { CHAT_PROMPT.into() };
+        let prompt = if works { project_prompt(&root) } else if cfg.tools { READ_PROMPT.into() } else { CHAT_PROMPT.into() };
         forget(&cfg.home);
         write_goose_settings(&cfg.home, &prompt)?;
         let on_event: Arc<dyn Fn(Event) + Send + Sync> = Arc::new(on_event);
-        let known = if cfg.tools { "Overview of the folder, and how to work" } else { "How to answer" };
+        let known = if works { "Overview of the folder, and how to work" } else { "How to answer" };
         let steps = Steps::new(on_event.clone(), Some((known.into(), prompt)));
         let approvals = Approvals::fresh(cfg.home.join("approvals"))?;
+        // A quarter of the model's memory, at four letters a token.
+        let sources = Mutex::new(Sources::new(cfg.sources.clone(), cfg.context as usize));
+        let reach = Reach { root, works, sources: cfg.sources.clone() };
+        let reach_file = cfg.home.join("config").join("reach.json");
+        std::fs::write(&reach_file, serde_json::to_vec(&reach)?)?;
         let log = std::fs::File::create(cfg.home.join("agent.log"))?;
 
         // goose reads the skills, plugins and hints that other agents keep in
@@ -232,8 +273,6 @@ impl Agent {
         // models lose their way in them, and the user did not add them here.
         // So goose gets an empty home folder and works in it. Only the tools
         // know the real ones, and the overview has the project's own rules.
-        let empty = cfg.home.join("home");
-        std::fs::create_dir_all(&empty)?;
         let mut cmd = Command::new(&cfg.goose);
         cmd.arg("acp").current_dir(&empty);
         for (name, _) in std::env::vars_os() {
@@ -270,7 +309,10 @@ impl Agent {
             .with_context(|| format!("could not start {}", cfg.goose.display()))?;
         let stdout = child.stdout.take().expect("piped");
         let shared = Arc::new(Shared {
-            root: root.clone(),
+            reach,
+            mode: Mutex::new(cfg.mode),
+            used: AtomicU64::new(0),
+            cut: AtomicBool::new(false),
             approvals: approvals.clone(),
             stdin: Mutex::new(child.stdin.take()),
             replies: Default::default(),
@@ -293,7 +335,7 @@ impl Agent {
             reader.replies.lock().unwrap().clear();
         });
 
-        let mut agent = Self { shared, child: Mutex::new(child), next: AtomicU64::new(1), session: String::new(), known: Default::default(), tools: cfg.tools, home: cfg.home.clone() };
+        let mut agent = Self { shared, child: Mutex::new(child), next: AtomicU64::new(1), session: String::new(), known: Default::default(), sources, tools: cfg.tools, home: cfg.home.clone() };
         let short = Some(Duration::from_secs(60));
         agent.request(
             "initialize",
@@ -303,7 +345,7 @@ impl Agent {
         )?;
         let servers = if cfg.tools {
             json!([{ "name": "kothar", "command": cfg.helper,
-                     "args": ["file-tools", root, approvals.0], "env": [{ "name": HOME, "value": real_home }] }])
+                     "args": ["file-tools", reach_file, approvals.0], "env": [{ "name": HOME, "value": real_home }] }])
         } else {
             json!([])
         };
@@ -326,15 +368,40 @@ impl Agent {
     }
 
     fn work(&self, earlier: &str, on: &[Skill], asked: &str) -> Result<()> {
-        let access = skills::access(on);
-        *self.shared.access.lock().unwrap() = access;
+        let reach = &self.shared.reach;
+        let mode = *self.shared.mode.lock().unwrap();
+        let by_skills = skills::access(on, asked);
+        *self.shared.access.lock().unwrap() = by_skills;
+        // What the model is told follows the mode at the start. What it may do
+        // is looked up again for each tool.
+        let access = if reach.works && mode.access() != Access::default() { by_skills } else { Access::default() };
         let first = on.iter().any(|s| s.reads && !self.known.lock().unwrap().contains(&s.id));
-        let brief = skills::brief(on, asked, &mut self.known.lock().unwrap(), self.tools);
+        let mut brief = skills::brief(on, asked, &mut self.known.lock().unwrap(), self.tools);
         let steps = &self.shared.steps;
-        let mut given: Vec<_> = (!earlier.is_empty()).then(|| ("Earlier in this thread".into(), earlier.into())).into_iter().collect();
-        given.extend(brief.iter().cloned());
         for s in on.iter().filter(|s| brief.iter().any(|b| b.0 == format!("Skill: {}", s.title))) {
             (self.shared.on_event)(Event::Tool { name: "skill".into(), args: json!({ "title": s.title }) });
+        }
+        // The job that a skill offers. What the user wrote after its words is
+        // the question itself.
+        let job = on.iter().find_map(|s| Some((s, s.started(asked)?)));
+        let about = job.map_or(asked, |j| if j.1.is_empty() { asked } else { j.1 });
+        let from_sources = {
+            let mut sources = self.sources.lock().unwrap();
+            if self.shared.cut.swap(false, Ordering::Relaxed) {
+                sources.forget();
+            }
+            let news = sources.news();
+            if !news.is_empty() {
+                (self.shared.on_event)(Event::Context { held: sources.held() });
+            }
+            brief.splice(0..0, news);
+            if asked == crate::project::INTRODUCE { String::new() } else { sources.related(about) }
+        };
+        let mut given: Vec<_> = (!earlier.is_empty()).then(|| ("Earlier in this thread".into(), earlier.into())).into_iter().collect();
+        given.extend(brief.iter().cloned());
+        given.extend(crate::project::parts(&from_sources));
+        if !from_sources.is_empty() {
+            brief.push((String::new(), format!("These parts of what the user added may matter:\n{from_sources}")));
         }
         if !self.tools {
             steps.message(asked, None, &given);
@@ -342,19 +409,21 @@ impl Agent {
             steps.model_ended();
             return Ok(());
         }
-        // The job that a skill offers. What the user wrote after its words is
-        // the question itself.
-        let job = on.iter().find_map(|s| Some((s, s.started(asked)?)));
-        let about = job.map_or(asked, |j| if j.1.is_empty() { asked } else { j.1 });
-        let change = access.files() && job.map_or_else(|| crate::project::asks_for_a_change(asked), |j| !j.0.tool.is_empty());
+        let wants = job.map_or_else(|| crate::project::asks_for_a_change(asked), |j| !j.0.tool.is_empty());
+        let change = access.files() && wants;
         let tool = job.map_or("", |j| if change { &j.0.tool } else { "" });
         let tool = if tool.is_empty() && change && asked.to_lowercase().contains("rename") { "move_file" } else { tool };
 
-        let mut places = crate::project::related(&self.shared.root, about);
-        let unread = crate::project::unread_note(&places);
+        let root = &reach.root;
+        let mut places = if reach.works { crate::project::related(root, about, change) } else { String::new() };
+        let unread = crate::project::unread_note(&format!("{places}{from_sources}"));
         let mut whole = false;
         if unread.is_none() && on.iter().any(|s| s.reads) && (first || job.is_some_and(|j| j.0.reads)) {
-            let files = crate::project::contents(&self.shared.root, about);
+            let mut files = if reach.works { crate::project::contents(root, about) } else { String::new() };
+            if files.is_empty() {
+                let folders = reach.sources.iter().filter(|s| s.folder);
+                files = folders.map(|s| crate::project::prefixed(&crate::project::contents(&s.path, about), &s.name)).collect();
+            }
             if !files.is_empty() {
                 places = files;
                 whole = true;
@@ -364,7 +433,7 @@ impl Agent {
         if asked == crate::project::INTRODUCE {
             steps.message("Kothar gets to know the folder", None, &given);
         } else {
-            let what = if change { "You want a change" } else { "You ask a question" };
+            let what = if mode == Mode::Plan { "You want a plan" } else if change { "You want a change" } else { "You ask a question" };
             steps.message(asked, Some((what, crate::project::understood(about), change)), &given);
         }
         // The files go before the question: small models do best what they read
@@ -372,6 +441,10 @@ impl Agent {
         let mut before = brief;
         if whole {
             before.push((String::new(), format!("These are the files in the folder:\n{places}")));
+        }
+        if whole && job.is_some_and(|j| j.0.compares) {
+            let lines = crate::project::only_in_one(&crate::project::parts(&places));
+            before.extend((!lines.is_empty()).then(|| (String::new(), lines)));
         }
         let mut text = with_skills(earlier, &before, asked);
         if change {
@@ -399,6 +472,18 @@ impl Agent {
                 "\n\n(Added by the app: these places in the project may matter. They are parts of files. \
                  If they do not answer the question, use search_files or read_file before you answer.)\n{places}"
             );
+        }
+        if asked != crate::project::INTRODUCE {
+            text += match (mode, wants) {
+                (Mode::Plan, _) => "\n\n(Added by the app: this chat is in Plan mode, so change nothing now. Read what you need. Then answer with a plan: \
+                     numbered steps, and in each one the file and what will be different in it. End with what is not clear yet. \
+                     Do not write that you will do it now, and name no tools. \
+                     If this is only a question, just answer it.)",
+                _ if !wants || access.files() => "",
+                (Mode::Read, _) if reach.works => "\n\n(Added by the app: this chat is in Read mode, so change nothing. Say in the answer what you would change, and that the \
+                     user can choose Write next to the message box.)",
+                _ => "\n\n(Added by the app: there is no project folder, so do not try to change files. Write what the user wants in your answer.)",
+            };
         }
         self.turn(&text)?;
         if !change {
@@ -430,7 +515,7 @@ impl Agent {
                 1 => "Checked: 1 file was changed".into(),
                 n => format!("Checked: {n} files were changed"),
             };
-            steps.checked(&title, true, "Counts the changes you allowed. What a command did is not counted.");
+            steps.checked(&title, true, "Counts the changes that were made with undo. What a command did is not counted.");
             return Ok(());
         }
         steps.checked("No file changed, so Kothar asks again", false, "The model did not put a change to you.");
@@ -486,23 +571,17 @@ impl Chat for Agent {
                                   "params": { "sessionId": self.session } }))
     }
 
+    fn set_mode(&self, mode: Mode) {
+        *self.shared.mode.lock().unwrap() = mode;
+    }
+
     /// "Don't allow" also ends the turn, so the user can say what to do instead.
     fn answer(&self, id: u64, allow: bool) -> Result<()> {
         let Some(w) = self.shared.asks.lock().unwrap().remove(&id) else {
             bail!("this question is no longer open")
         };
         if allow {
-            let changes: &[_] = match &w.proposal {
-                Proposal::Files { changes, .. } => changes,
-                Proposal::Command { .. } => &[],
-            };
-            let ready = (|| {
-                let mut undo = self.shared.undo.lock().unwrap();
-                for c in changes {
-                    undo.save(c.path.clone())?;
-                }
-                self.shared.approvals.record(&w.tool, &w.args, changes)
-            })();
+            let ready = self.shared.approve(&w.tool, &w.args, &w.proposal);
             if let Err(e) = ready {
                 self.shared.permission(&w.rpc_id, false)?;
                 return Err(e);
@@ -550,6 +629,19 @@ impl Shared {
 
     fn reply(&self, id: &Value, result: Value) -> Result<()> {
         self.send(&json!({ "jsonrpc": "2.0", "id": id, "result": result }))
+    }
+
+    /// Keeps the files for "Undo", and records that this exact change is fine.
+    fn approve(&self, tool: &str, args: &Value, proposal: &Proposal) -> Result<()> {
+        let changes: &[_] = match proposal {
+            Proposal::Files { changes, .. } => changes,
+            Proposal::Command { .. } => &[],
+        };
+        let mut undo = self.undo.lock().unwrap();
+        for c in changes {
+            undo.save(c.path.clone())?;
+        }
+        self.approvals.record(tool, args, changes)
     }
 
     /// Always "once". The "always" options would let goose stop asking.
@@ -609,6 +701,10 @@ impl Shared {
             }
             Some("usage_update") => {
                 if let (Some(used), Some(size)) = (u["used"].as_u64(), u["size"].as_u64()) {
+                    let before = self.used.swap(used, Ordering::Relaxed);
+                    if used > 0 && used < before / 4 * 3 {
+                        self.cut.store(true, Ordering::Relaxed);
+                    }
                     (self.on_event)(Event::Memory { used, size });
                 }
             }
@@ -631,7 +727,14 @@ impl Shared {
         let tool = full.strip_prefix("kothar__").unwrap_or("");
         (self.on_event)(Event::Tool { name: full.clone(), args: args.clone() });
         let access = *self.access.lock().unwrap();
-        let allow = match decide(&self.root, access, tool, &args) {
+        let mode = *self.mode.lock().unwrap();
+        let mut decision = decide(&self.reach, mode, access, tool, &args);
+        if let Decision::Go(proposal) = decision {
+            let mut turn = self.turn.lock().unwrap();
+            turn.auto += 1;
+            decision = if turn.auto > MAX_AUTO { Decision::Ask(proposal) } else { Decision::Go(proposal) };
+        }
+        let allow = match decision {
             // Only the empty ones from [`GOOSE_SKILLS`] are there to load.
             _ if full == "load_skill" => true,
             Decision::Allow => {
@@ -649,18 +752,47 @@ impl Shared {
                 true
             }
             Decision::Refuse => false,
-            Decision::NotWithSkills => {
-                let first = !std::mem::replace(&mut self.turn.lock().unwrap().refused, true);
-                if first {
-                    let what = match tool {
-                        "run_command" => "run a command",
-                        "move_file" => "rename a file",
-                        _ => "change a file",
-                    };
-                    let note = format!("Kothar did not let the model {what}, because no skill that is on may do that. To allow it, turn the skills off and ask again.");
+            Decision::No(why) => {
+                let what = match tool {
+                    "run_command" => "run a command",
+                    "move_file" => "rename a file",
+                    _ => "change a file",
+                };
+                let (note, tell) = match why {
+                    No::Skills => (
+                        format!("Kothar did not let the model {what}, because the skill at work may not do that. To allow it, turn the skill off and ask again."),
+                        "The app does not allow this while it does this job. The user was not asked. Do the job without it, or answer in the chat.",
+                    ),
+                    No::Mode => (
+                        format!("Kothar did not let the model {what}, because this chat only reads now. To allow it, choose Write next to the message box."),
+                        "This chat only reads now, so nothing can change. The user was not asked. Say in your answer what you would do.",
+                    ),
+                    No::Folder => (
+                        format!("Kothar did not let the model {what}, because this chat has no project folder. You can add one under Context."),
+                        crate::sources::NO_FOLDER,
+                    ),
+                };
+                if !std::mem::replace(&mut self.turn.lock().unwrap().refused, true) {
                     (self.on_event)(Event::Note { text: note });
                 }
-                false
+                // goose would tell the model that the user declined, and the
+                // model then says so. The tool gives it the real reason, and
+                // does nothing, because nothing was approved.
+                self.approvals.refuse(tell).is_ok()
+            }
+            Decision::Go(proposal) => {
+                let ready = self.approve(tool, &args, &proposal).is_ok();
+                if ready {
+                    {
+                        let mut turn = self.turn.lock().unwrap();
+                        turn.acted = true;
+                        turn.last = tool.into();
+                    }
+                    let step = self.steps.asks(id_text, "Auto mode");
+                    self.steps.by_itself(step);
+                    (self.on_event)(Event::Auto { proposal });
+                }
+                ready
             }
             Decision::Ask(proposal) => {
                 {
