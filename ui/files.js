@@ -143,6 +143,7 @@ function askSupport(unknown) {
 function startFiles() {
   $("to-files").onclick = () => show("files");
   $("privacy").onclick = () => invoke("privacy").catch(problem);
+  $("report").onclick = () => invoke("report_answer").catch(problem);
   $("formats-open").onclick = $("formats-open-2").onclick = showFormats;
   $("formats-close").onclick = () => $("formats-dialog").close();
   $("formats-search").oninput = drawFormats;

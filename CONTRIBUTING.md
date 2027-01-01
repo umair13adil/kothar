@@ -14,6 +14,8 @@ npx @tauri-apps/cli@2 build            # build the installer
 
 If the Mac build stops with "AppleEvent timed out", Finder did not answer. Run the build with `CI=true` in front, which skips arranging the installer window.
 
+On Windows you also need the Visual Studio Build Tools with C++. `python scripts/fetch_engines.py` takes the Visual C++ runtime from them, because a new PC does not have it. `python scripts/build_msix.py` makes the Microsoft Store package and needs the Windows SDK. What to enter in Partner Center is in [docs/msstore/listing.md](docs/msstore/listing.md).
+
 The edition for the Mac App Store has no commands and no package installs, and Kothar's own small agent takes goose's place, because Apple's sandbox allows neither. Build it with `python3 scripts/build_appstore.py`, which also signs it. To try that edition anywhere, set `KOTHAR_STORE=1` when you start the app or `kothar-probe`.
 
 Supported: Macs with Apple silicon on macOS 15 or later, and 64-bit Windows. Commands need Windows 11 24H2 or later with recent updates. Linux works for development.

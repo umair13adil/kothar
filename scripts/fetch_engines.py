@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
 """Downloads the pinned llama.cpp and goose builds into src-tauri/engines.
 
-On a Mac it also builds the small Apple Intelligence program from apple/.
+On a Mac it also builds the small Apple Intelligence program from apple/. On
+Windows it adds Microsoft's C++ runtime, which both engines need and a new
+computer does not have.
 
 Every file is checked against the SHA-256 below before it is unpacked. To
 update a version, change it here together with its hashes.
 """
-import hashlib, io, platform, shutil, subprocess, sys, tarfile, urllib.request, zipfile
+import hashlib, io, os, platform, shutil, subprocess, sys, tarfile, urllib.request, zipfile
 from pathlib import Path
 
 LLAMA, GOOSE = "b13837", "v1.64.0"
@@ -26,6 +28,13 @@ FILES = {
         ("goose", GOOSE_URL + "x86_64-unknown-linux-gnu.tar.bz2", "60d18abe7a93a38b4986192e317e11346761c4d25a5bd6faf831a1fc3246f4ad"),
     ],
 }
+
+# The licenses ask to come along, and not every download has its own.
+LICENSES = {
+    "llama": (f"https://raw.githubusercontent.com/ggml-org/llama.cpp/{LLAMA}/LICENSE", "94f29bbed6a22c35b992c5c6ebf0e7c92f13b836b90f36f461c9cf2f0f1d010d"),
+    "goose": (f"https://raw.githubusercontent.com/aaif-goose/goose/{GOOSE}/LICENSE", "44459b86c2e96fdbfd8a6b5c33d30d4b04b5293fcb2ec96fe4dcc4e0f90b8962"),
+}
+RUNTIME = ("msvcp140.dll", "vcruntime140.dll", "vcruntime140_1.dll")
 
 
 def wanted(engine: str, name: str) -> bool:
@@ -85,6 +94,28 @@ def build_apple(source: Path, out: Path) -> None:
     print("  apple: built")
 
 
+def add_runtime(out: Path) -> None:
+    """Copies the files that Visual Studio has for passing on with an app."""
+    studio = Path(os.environ["ProgramFiles(x86)"]) / "Microsoft Visual Studio"
+    where = subprocess.run([studio / "Installer/vswhere.exe", "-products", "*", "-latest", "-property", "installationPath"],
+                           check=True, capture_output=True, text=True).stdout.strip()
+    found = sorted(Path(where).glob("VC/Redist/MSVC/*/x64/Microsoft.VC*.CRT"))
+    if not found:
+        sys.exit("Visual Studio's C++ runtime is missing: install the C++ build tools")
+    for name in RUNTIME:
+        shutil.copy2(found[-1] / name, out / name)
+
+
+def get(url: str, want: str) -> bytes:
+    print("getting", url)
+    with urllib.request.urlopen(url) as r:
+        data = r.read()
+    got = hashlib.sha256(data).hexdigest()
+    if got != want:
+        sys.exit(f"wrong SHA-256 for {url}\n  expected {want}\n  got      {got}")
+    return data
+
+
 def main() -> None:
     key = f"{platform.system()}-{platform.machine()}"
     if key not in FILES:
@@ -93,16 +124,14 @@ def main() -> None:
     if platform.system() == "Darwin":
         build_apple(root.parent.parent / "apple" / "kothar-apple.swift", root / "apple")
     for engine, url, want in FILES[key]:
-        print("getting", url)
-        with urllib.request.urlopen(url) as r:
-            data = r.read()
-        got = hashlib.sha256(data).hexdigest()
-        if got != want:
-            sys.exit(f"wrong SHA-256 for {url}\n  expected {want}\n  got      {got}")
+        data = get(url, want)
         out = root / engine
         shutil.rmtree(out, ignore_errors=True)
         out.mkdir(parents=True)
         unpack(engine, url, data, out)
+        (out / f"LICENSE-{engine}").write_bytes(get(*LICENSES[engine]))
+        if platform.system() == "Windows":
+            add_runtime(out)
         size = sum(f.stat().st_size for f in out.iterdir())
         print(f"  {engine}: {len(list(out.iterdir()))} files, {size / 1e6:.0f} MB")
 

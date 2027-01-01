@@ -202,10 +202,64 @@ impl Programs {
                 }
             }
         }
-        path.extend(system);
+        if cfg!(windows) {
+            // Python's own name for itself here is "python", and models write
+            // "python3". This starts the one of the venv too.
+            let own = tmp.join("programs");
+            if std::fs::create_dir(&own).is_ok() && std::fs::write(own.join("python3.cmd"), "@python %*\r\n").is_ok() {
+                path.push(own);
+            }
+            path.extend(system.iter().filter(|p| !is_alias(p)).cloned());
+            let (found, all) = windows_python();
+            read.extend(all);
+            if let (false, Some(python)) = (path.iter().skip(venv.iter().count()).any(|d| d.join("python.exe").is_file()), found) {
+                path.push(python.join("Scripts"));
+                path.push(python);
+            }
+        } else {
+            path.extend(system);
+        }
         let mut seen = std::collections::HashSet::new();
         path.retain(|p| p.is_dir() && seen.insert(p.clone()));
         Self { path, read, venv }
+    }
+}
+
+/// Programs from the Microsoft Store, also Python's install manager, are only
+/// names in this folder, and no sandbox can start those.
+fn is_alias(folder: &Path) -> bool {
+    folder.ends_with("Microsoft/WindowsApps")
+}
+
+/// The newest Python on a Windows PC, and the folders where all of them are,
+/// because a venv can use an older one.
+fn windows_python() -> (Option<PathBuf>, Vec<PathBuf>) {
+    let var = |name: &str| std::env::var_os(name).map(PathBuf::from);
+    // The install manager, and the installer for one user and for everyone.
+    let places = [
+        var("LOCALAPPDATA").map(|d| (d.join("Python"), "pythoncore-")),
+        var("LOCALAPPDATA").map(|d| (d.join("Programs/Python"), "Python3")),
+        var("ProgramFiles").map(|d| (d, "Python3")),
+    ];
+    let (mut all, mut read) = (Vec::new(), Vec::new());
+    for (place, start) in places.into_iter().flatten() {
+        let found = std::fs::read_dir(&place).into_iter().flatten().flatten().map(|d| d.path());
+        let found: Vec<PathBuf> = found.filter(|p| p.file_name().is_some_and(|n| n.to_string_lossy().starts_with(start)) && p.join("python.exe").is_file()).collect();
+        read.extend(found.iter().cloned());
+        all.extend(found);
+    }
+    (all.into_iter().max_by_key(|p| python_version(p)), read)
+}
+
+/// `pythoncore-3.15-64` and `Python315` are both 3.15.
+fn python_version(path: &Path) -> (u32, u32) {
+    match version(path)[..] {
+        [joined, ..] if joined >= 30 => {
+            let minor = joined.to_string()[1..].parse().unwrap_or(0);
+            (3, minor)
+        }
+        [major, minor, ..] => (major, minor),
+        _ => (0, 0),
     }
 }
 
@@ -274,5 +328,8 @@ mod tests {
         let p = Programs::find(t.path(), t.path());
         assert_eq!((p.path.first(), p.venv), (Some(&bin), Some(t.path().join(".venv"))));
         assert!(version(Path::new("3.12.1")) > version(Path::new("3.9.20")));
+        assert_eq!(python_version(Path::new("pythoncore-3.15-64")), python_version(Path::new("Python315")));
+        assert!(python_version(Path::new("Python312-32")) > python_version(Path::new("Python39")));
+        assert!(is_alias(&PathBuf::from("a").join("Microsoft").join("WindowsApps")));
     }
 }

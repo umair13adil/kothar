@@ -668,9 +668,9 @@ fn open_made(app: tauri::AppHandle, state: State<App>, path: PathBuf, show: bool
     } else if cfg!(target_os = "macos") {
         cmd.arg("-R").arg(&path);
     } else if cfg!(windows) {
-        let mut select = std::ffi::OsString::from("/select,");
-        select.push(&path);
-        cmd.arg(select);
+        // Explorer wants the quotes around the path only, which `arg` cannot do.
+        #[cfg(windows)]
+        std::os::windows::process::CommandExt::raw_arg(&mut cmd, format!("/select,\"{}\"", path.display()));
     } else {
         cmd.arg(path.parent().unwrap_or(&path));
     }
@@ -688,9 +688,7 @@ fn formats() -> &'static [formats::Format] {
 /// the ending goes in, never anything else about the file.
 #[tauri::command(async)]
 fn ask_for_format(ending: String) -> Reply<()> {
-    let link = request_link(&ending);
-    let mut cmd = std::process::Command::new(if cfg!(target_os = "macos") { "open" } else if cfg!(windows) { "explorer" } else { "xdg-open" });
-    cmd.arg(link).spawn().map(drop).map_err(text)
+    open_page(&request_link(&ending))
 }
 
 fn request_link(ending: &str) -> String {
@@ -702,8 +700,7 @@ fn request_link(ending: &str) -> String {
         "Please let Kothar open {what}{name}.\n\nIt would need: {}.\nKothar {} on {system}.\n\nWhat I want to do with such a file:\n",
         it.needs, env!("CARGO_PKG_VERSION")
     );
-    let code = |t: &str| t.bytes().map(|b| if b.is_ascii_alphanumeric() { (b as char).to_string() } else { format!("%{b:02X}") }).collect::<String>();
-    format!("https://github.com/umair13adil/kothar-local-ai-agent/issues/new?title={}&body={}", code(&format!("Open {what}{name}")), code(&body))
+    format!("{ISSUES}?title={}&body={}", percent(&format!("Open {what}{name}")), percent(&body))
 }
 
 /// Saved threads with these words in them, or all.
@@ -850,12 +847,42 @@ fn apple_settings() -> Reply<()> {
     std::process::Command::new("open").arg(page).status().map(drop).map_err(text)
 }
 
-/// Opens the privacy policy in the browser. Apple asks for a way to it in the app.
+/// Opens the privacy policy in the browser. The stores ask for a way to it in the app.
 #[tauri::command(async)]
 fn privacy() -> Reply<()> {
-    let page = "https://www.seednseeds.com/kothar/privacy/";
-    let mut cmd = std::process::Command::new(if cfg!(target_os = "macos") { "open" } else if cfg!(windows) { "explorer" } else { "xdg-open" });
-    cmd.arg(page).spawn().map(drop).map_err(text)
+    open_page("https://www.seednseeds.com/kothar/privacy/")
+}
+
+/// Opens a page where the user can tell us about an answer that is harmful.
+/// Microsoft asks for a way to do that. Nothing of the chat goes in by itself.
+#[tauri::command(async)]
+fn report_answer(app: tauri::AppHandle, state: State<App>) -> Reply<()> {
+    let model = state.model.lock().unwrap().clone().unwrap_or_default();
+    open_page(&report_link(&model, &app.package_info().version.to_string()))
+}
+
+fn report_link(model: &str, version: &str) -> String {
+    // The name of a file the user added can be private, so only ours go in.
+    let model = kothar_core::catalog::MODELS.iter().find(|m| m.id == model).map_or("another model", |m| m.name);
+    let body = format!(
+        "This page is public, so leave out anything private.\n\nWhat I asked:\n\nWhat was wrong with the answer:\n\nKothar {version} with {model}.\n"
+    );
+    format!("{ISSUES}?title={}&body={}", percent("Report a harmful answer"), percent(&body))
+}
+
+const ISSUES: &str = "https://github.com/umair13adil/kothar-local-ai-agent/issues/new";
+
+fn percent(t: &str) -> String {
+    t.bytes().map(|b| if b.is_ascii_alphanumeric() { (b as char).to_string() } else { format!("%{b:02X}") }).collect()
+}
+
+fn open_page(link: &str) -> Reply<()> {
+    let mut cmd = std::process::Command::new(if cfg!(target_os = "macos") { "open" } else if cfg!(windows) { "rundll32" } else { "xdg-open" });
+    if cfg!(windows) {
+        // Explorer opens the Documents folder for a link with a question mark.
+        cmd.arg("url.dll,FileProtocolHandler");
+    }
+    cmd.arg(link).spawn().map(drop).map_err(text)
 }
 
 fn main() {
@@ -869,7 +896,7 @@ fn main() {
         })
         .invoke_handler(tauri::generate_handler![
             setup, use_model, open_thread, change_context, set_mode, family, list_threads, read_thread, rename_thread, delete_thread, export_thread, send, next_questions, answer, stop, undo, made, open_made, formats, ask_for_format, get_model, stop_download, add_model, apple_settings,
-            privacy, list_skills, look_at_skill, add_skill, remove_skill, read_skill_file, save_skill
+            privacy, report_answer, list_skills, look_at_skill, add_skill, remove_skill, read_skill_file, save_skill
         ])
         .build(tauri::generate_context!())
         .expect("could not start Kothar");
@@ -888,7 +915,14 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
-    use super::{change, recap, request_link, said, Thread, Turn};
+    use super::{change, recap, report_link, request_link, said, Thread, Turn};
+
+    #[test]
+    fn a_report_has_nothing_of_the_user() {
+        assert!(report_link("gemma-4-12b", "1.0.0").contains("Gemma%204%2012B"));
+        let link = report_link("my-secret-model", "1.0.0");
+        assert!(!link.contains("secret") && link.contains("another%20model"), "{link}");
+    }
 
     #[test]
     fn a_request_has_only_the_kind_of_file() {
