@@ -1218,7 +1218,6 @@ pub(crate) fn with_skills(earlier: &str, brief: &[(String, String)], asked: &str
     format!("(Looked up by the app. The user did not write or add this now, so do not describe it.)\n{}\n(End of what the app looked up)\n\n{earlier}{asked}", brief.join("\n"))
 }
 
-/// A tool call in a few words.
 /// Whether a file with a name that ends like this was made. Of "Opening
 /// hours.pdf" only "hours.pdf" is seen in a message.
 fn made(end: &str, changed: &[(PathBuf, Option<String>)]) -> bool {
@@ -1233,6 +1232,7 @@ fn to_user(says: &str) -> String {
     c.next().map(|f| f.to_uppercase().chain(c).collect()).unwrap_or_default()
 }
 
+/// A tool call in a few words.
 fn title(tool: &str, args: &Value) -> String {
     let get = |name: &str| args[name].as_str().unwrap_or("").to_owned();
     match tool.strip_prefix("kothar__").unwrap_or(tool) {

@@ -77,6 +77,11 @@ impl Undo {
         self.saved.iter().filter(|s| s.path.is_file()).map(|s| (s.path.clone(), s.copy.as_ref().map(text))).collect()
     }
 
+    /// The files that it puts back or takes away.
+    pub fn paths(&self) -> Vec<PathBuf> {
+        self.saved.iter().map(|s| s.path.clone()).collect()
+    }
+
     pub fn len(&self) -> usize {
         self.saved.len()
     }

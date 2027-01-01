@@ -62,6 +62,9 @@ pub enum Part {
     },
 }
 
+/// Shown in a turn that the user put back.
+pub const UNDONE: &str = "Undone. The files are as they were.";
+
 /// A thread in the list.
 #[derive(serde::Serialize)]
 pub struct Head {
@@ -108,6 +111,11 @@ impl Turn {
             Some(s) => *s = step.clone(),
             None => self.steps.push(step.clone()),
         }
+    }
+
+    /// Whether the user put the files of this turn back.
+    pub fn undone(&self) -> bool {
+        self.parts.iter().any(|p| matches!(p, Part::Note { text } if text == UNDONE))
     }
 
     pub fn reply(&self) -> String {
