@@ -14,6 +14,8 @@ npx @tauri-apps/cli@2 build            # build the installer
 
 If the Mac build stops with "AppleEvent timed out", Finder did not answer. Run the build with `CI=true` in front, which skips arranging the installer window.
 
+On Windows you also need the Visual Studio Build Tools with C++. `python scripts/fetch_engines.py` takes the Visual C++ runtime from them, because a new PC does not have it. `python scripts/build_msix.py` makes the Microsoft Store package and needs the Windows SDK. What to enter in Partner Center is in [docs/msstore/listing.md](docs/msstore/listing.md).
+
 Supported: Macs with Apple silicon on macOS 15 or later, and 64-bit Windows. Commands need Windows 11 24H2 or later with recent updates. Linux works for development.
 
 The app finds models that are already on the computer (Hugging Face, LM Studio, Jan and Ollama folders) and can download others. Then open a project folder, or just chat.

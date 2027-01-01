@@ -664,10 +664,9 @@ impl Agent {
             out.extend(crate::code::missing(root, &changed));
             if tool == "write_file" && job.is_none() {
                 // It says that it wrote summary.md, and wrote something else.
-                let words = asked.split(|c: char| c.is_whitespace() || "\"'`,;:()".contains(c)).map(|w| w.trim_end_matches(['.', '?', '!']));
-                let new = words.filter(|w| w.rsplit_once('.').is_some_and(|(a, e)| !a.is_empty() && crate::formats::known(e).is_some()));
-                if let Some(name) = new.last().filter(|n| reach.find(n).is_ok_and(|p| !p.exists())) {
-                    out.push(crate::code::Gap { says: format!("the user asked for the file {name}, and it is not there"), at: root.join(name) });
+                let there = |n: &str| reach.find(n).is_ok_and(|p| p.exists());
+                if let Some(name) = absent(asked, there).filter(|n| reach.find(n).is_ok()) {
+                    out.push(crate::code::Gap { says: format!("The user asked for the file {name}, and it is not there"), at: root.join(name) });
                 }
             }
             for (file, text) in job.iter().flat_map(|j| &j.0.makes) {
@@ -1201,6 +1200,26 @@ fn foreign(changes: &[crate::tools::Change], said: &str, seen: &str) -> Option<S
     })
 }
 
+/// The last file named in the request that is not there. A name can have
+/// spaces, so "list.csv" is there when "Price list.csv" is.
+fn absent(asked: &str, there: impl Fn(&str) -> bool) -> Option<&str> {
+    let edge = |c: char| c.is_whitespace() || "\"'`,;:()".contains(c);
+    let mut words = Vec::new();
+    let mut from = 0;
+    for part in asked.split_inclusive(edge) {
+        let word = part.trim_end_matches(edge).trim_end_matches(['.', '?', '!']);
+        if !word.is_empty() {
+            words.push((from, from + word.len()));
+        }
+        from += part.len();
+    }
+    let (i, &(start, end)) = words.iter().enumerate().rfind(|(_, &(a, z))| {
+        asked[a..z].rsplit_once('.').is_some_and(|(name, e)| !name.is_empty() && crate::formats::known(e).is_some())
+    })?;
+    let longer = words[i.saturating_sub(8)..=i].iter().any(|&(a, _)| there(&asked[a..end]));
+    (!longer).then(|| &asked[start..end])
+}
+
 /// The message as the model gets it. The user's words come last, because small
 /// models follow best what they read last.
 pub(crate) fn with_skills(earlier: &str, brief: &[(String, String)], asked: &str) -> String {
@@ -1237,6 +1256,17 @@ fn describe(e: &Value) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_file_name_with_spaces_is_not_missing() {
+        let there = |n: &str| ["Price list.csv", "notes.md", "Shop prices.pdf"].contains(&n);
+        assert_eq!(absent("Make a PDF from Price list.csv. Name and price only.", there), None);
+        assert_eq!(absent("Write \"Shop prices.pdf\" from notes.md, please", there), None);
+        assert_eq!(absent("Put it in Shop prices.pdf!", there), None);
+        assert_eq!(absent("Read notes.md and write summary.md.", there), Some("summary.md"));
+        assert_eq!(absent("Mach größe.csv", there), Some("größe.csv"));
+        assert_eq!(absent("Say hello.", there), None);
+    }
 
     #[test]
     fn knows_a_change_that_the_user_did_not_name() {

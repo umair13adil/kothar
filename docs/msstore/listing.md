@@ -77,6 +77,21 @@ Answer the questionnaire as it is asked. The facts: a chat with an AI that runs 
 - No account, no tracking, no ads
 - Free and open source
 
+**Pictures** (in `docs/msstore/pictures`, 3840 x 2160, taken from the packaged app on Windows 11)
+
+| File | Caption |
+| --- | --- |
+| 1-your-files-your-ai.png | Kothar works on your own files with an AI that runs on your computer. |
+| 2-ask-your-files.png | Ask about a folder and get the answer from your files. |
+| 3-you-say-yes.png | In Write mode you see each change before it happens. Auto asks less. |
+| 4-get-the-finished-file.png | Ask for a PDF, a Word document or a spreadsheet, and it is in your folder. |
+| 5-new-skill-one-tap.png | Add a skill with one tap, or write your own. |
+| 6-watch-every-step.png | The live map shows each step while it happens. |
+| 7-pick-your-ai.png | Kothar shows which AI models fit your PC. |
+| 8-run-your-tests.png | Each command waits for your yes and runs without internet. |
+
+Store logo, 1:1 app tile icon: `tile-300x300.png`.
+
 **Search terms** (at most 7, no prices and no names of other products)
 
 local AI, private AI, AI agent, offline AI, file assistant, document chat, AI for files
