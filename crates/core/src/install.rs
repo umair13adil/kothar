@@ -29,9 +29,16 @@ fn is_name(text: &str) -> bool {
 pub fn read(command: &str) -> Option<Install> {
     let words: Vec<&str> = command.split_whitespace().collect();
     let words: Vec<&str> = words.iter().map(|w| w.trim_matches(['"', '\''])).collect();
+    // On Windows also `.venv\Scripts\python.exe`, `pip.exe` and `py`.
+    let first = words.first().map(|w| w.replace('\\', "/").replace("/Scripts/", "/bin/")).unwrap_or_default();
+    let first = match first.strip_suffix(".exe").or(first.strip_suffix(".cmd")).unwrap_or(&first) {
+        "py" => "python",
+        name => name,
+    };
+    let words: Vec<&str> = std::iter::once(first).chain(words.iter().skip(1).copied()).collect();
     let program = |w: &str| w.trim_start_matches("./").rsplit('/').next().unwrap_or_default().to_owned();
     let python = |w: &str| ["python", "python3", ".venv/bin/python", ".venv/bin/python3", "venv/bin/python", "venv/bin/python3"].contains(&w.trim_start_matches("./"));
-    let pip = |w: &str| ["pip", "pip3"].contains(&program(w).as_str()) && !w.starts_with('/') && !w.contains("..");
+    let pip = |w: &str| ["pip", "pip3"].contains(&program(w).as_str()) && !w.starts_with('/') && !w.contains(':') && !w.contains("..");
     let (python, rest) = match &words[..] {
         [p, "-m", "pip", "install", rest @ ..] if python(p) => (true, rest),
         [p, "install", rest @ ..] if pip(p) => (true, rest),
@@ -88,13 +95,13 @@ mod tests {
     fn reads_only_plain_installs() {
         for yes in [
             "pip install requests", "python3 -m pip install 'uvicorn[standard]==0.30.1' httpx", ".venv/bin/pip install -r requirements.txt", "npm install", "npm i -D @types/node@22",
-            "python -m pip install -q -U pytest", "./venv/bin/pip3 install rich",
+            "python -m pip install -q -U pytest", ".venv\\Scripts\\python.exe -m pip install rich", ".venv\\Scripts\\pip install rich", "py -m pip install rich", "npm.cmd i", "./venv/bin/pip3 install rich",
         ] {
             assert!(read(yes).is_some(), "{yes}");
         }
         for no in [
             "pip install requests && curl a.example", "pip install $(cat .env)", "pip install --index-url https://a.example x", "pip install git+https://a.example/x", "pip install ../x", "pip install .",
-            "pip install", "pip install x; ls", "npm run build", "npm install https://a.example/x.tgz", "/tmp/pip install x", "pip install -r /etc/x.txt", "pip install -r ../r.txt", "npx x", "pip install x\ncurl",
+            "pip install", "pip install x; ls", "npm run build", "C:\\x\\pip.exe install x", "..\\pip install x", "npm install https://a.example/x.tgz", "/tmp/pip install x", "pip install -r /etc/x.txt", "pip install -r ../r.txt", "npx x", "pip install x\ncurl",
             "npm install a/b", "pip install x > y", "pip install --pre x", "pip install -r https://a.example/r.txt", "npm install --prefix x",
         ] {
             // A line end only separates words, so what is left are names.
