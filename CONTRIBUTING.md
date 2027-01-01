@@ -16,6 +16,8 @@ If the Mac build stops with "AppleEvent timed out", Finder did not answer. Run t
 
 On Windows you also need the Visual Studio Build Tools with C++. `python scripts/fetch_engines.py` takes the Visual C++ runtime from them, because a new PC does not have it. `python scripts/build_msix.py` makes the Microsoft Store package and needs the Windows SDK. What to enter in Partner Center is in [docs/msstore/listing.md](docs/msstore/listing.md).
 
+The edition for the Mac App Store has no commands and no package installs, and Kothar's own small agent takes goose's place, because Apple's sandbox allows neither. Build it with `python3 scripts/build_appstore.py`, which also signs it. To try that edition anywhere, set `KOTHAR_STORE=1` when you start the app or `kothar-probe`.
+
 Supported: Macs with Apple silicon on macOS 15 or later, and 64-bit Windows. Commands need Windows 11 24H2 or later with recent updates. Linux works for development.
 
 The app finds models that are already on the computer (Hugging Face, LM Studio, Jan and Ollama folders) and can download others. Then open a project folder, or just chat.
@@ -59,6 +61,8 @@ Run these on your own computer before you open a pull request. The automatic bui
 | `crates/core/src/project.rs`, `skills/folder-*` | What a model is told about a folder: an overview, the code that fits a question, and a skill for each kind of folder. |
 | `crates/core/src/skills.rs`, `skills/` | The skills people can add to a thread, and what each may do. |
 | `crates/core/src/agent.rs` | Talks to goose over the Agent Client Protocol. |
+| `crates/core/src/edition.rs`, `own_agent.rs`, `socket.rs` | What is different in the App Store edition: its agent, and how it reaches llama.cpp without the network. |
+| `src-tauri/src/access.rs`, `src-tauri/appstore/` | Keeps access to picked folders in Apple's sandbox, and what the store needs. |
 | `crates/core/src/tools.rs` | The file tools the agent uses, limited to what the chat can reach. |
 | `crates/core/src/sources.rs` | What a chat can reach: its project folder, and what the user added for reading. |
 | `crates/core/src/policy.rs`, `approvals.rs` | The modes, when to ask, and proof of what was approved. |

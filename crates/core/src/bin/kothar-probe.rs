@@ -195,6 +195,7 @@ fn start_server(engines: &Path, models: &Path) -> Result<Llama> {
         models: list,
         log: std::env::temp_dir().join("kothar-model-server.log"),
         context: CONTEXT,
+        socket: kothar_core::edition::store(),
     })
 }
 
@@ -313,7 +314,7 @@ fn start_on(engines: &Path, source: &dyn ModelSource, model: &str, folder: Optio
     let agent = Arc::new(Agent::start(
         &AgentConfig {
             helper: std::env::current_exe()?,
-            goose: std::fs::canonicalize(engines.join("goose").join(exe("goose"))).map(tools::plain)?,
+            goose: if kothar_core::edition::store() { std::env::current_exe()? } else { std::fs::canonicalize(engines.join("goose").join(exe("goose"))).map(tools::plain)? },
             home,
             folder: folder.map(Path::to_owned),
             sources,

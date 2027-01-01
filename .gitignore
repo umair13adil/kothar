@@ -4,3 +4,5 @@
 /src-tauri/gen
 /models
 __pycache__
+/src-tauri/appstore/embedded.provisionprofile
+/src-tauri/bin

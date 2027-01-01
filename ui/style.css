@@ -17,7 +17,7 @@
 }
 * { box-sizing: border-box; }
 html { scrollbar-width: thin; scrollbar-color: color-mix(in srgb, var(--ink) 35%, transparent) transparent; }
-[hidden] { display: none !important; }
+[hidden], body:not(.is-store) .store, .is-store .full { display: none !important; }
 body {
   position: relative; margin: 0; height: 100vh; display: flex; flex-direction: column;
   background: var(--ground); color: var(--ink); font: 16px/1.5 Figtree, sans-serif;

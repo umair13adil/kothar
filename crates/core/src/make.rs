@@ -154,7 +154,12 @@ fn blocks(text: &str) -> Vec<Block> {
                 None => runs.push((style, t.into_string())),
             },
             Event::Code(t) => runs.push((Style { code: true, ..style }, t.into_string())),
-            Event::SoftBreak => runs.push((style, " ".into())),
+            // Models write short lines under each other and mean them so. Only a
+            // long line is one that was cut to fit.
+            Event::SoftBreak => {
+                let line = runs.iter().rev().map(|(_, t)| t.as_str()).take_while(|t| *t != "\n").map(|t| t.chars().count()).sum::<usize>();
+                runs.push((style, if line < SHORT { "\n" } else { " " }.into()));
+            }
             Event::HardBreak => runs.push((style, "\n".into())),
             Event::InlineHtml(t) | Event::Html(t) if t.trim_start().to_lowercase().starts_with("<br") => runs.push((style, "\n".into())),
             // Not markup here, so it is text that happens to look like it.
@@ -168,6 +173,9 @@ fn blocks(text: &str) -> Vec<Block> {
 }
 
 /* PDF */
+
+/// Characters. A shorter line ends where it was meant to end.
+const SHORT: usize = 55;
 
 const PAGE: (f32, f32) = (595.0, 842.0); // A4
 const MARGIN: f32 = 60.0;
@@ -663,6 +671,16 @@ mod tests {
         let (_t, read) = made("long.pdf", &format!("{long}\n| a | b |\n|---|---|\n{table}"));
         assert!((0..300).all(|i| read.contains(&format!("number{i}"))) && (0..120).all(|i| read.contains(&format!("cell{i}"))));
         assert!(read.contains("2 / "));
+    }
+
+    #[test]
+    fn short_lines_stay_and_cut_ones_join() {
+        let text = |t: &str| match &blocks(t)[..] {
+            [Block::Text(_, runs)] => runs.iter().map(|r| r.1.as_str()).collect::<String>(),
+            b => panic!("{b:?}"),
+        };
+        assert_eq!(text("Monday: 9 to 5\nTuesday: **9** to 4\nSunday: closed"), "Monday: 9 to 5\nTuesday: 9 to 4\nSunday: closed");
+        assert_eq!(text("This is a long sentence that was cut to fit in some window,\nand it goes on."), "This is a long sentence that was cut to fit in some window, and it goes on.");
     }
 
     #[test]

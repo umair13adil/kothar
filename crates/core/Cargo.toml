@@ -17,7 +17,7 @@ quick-xml = "0.43"
 zip = { version = "9", default-features = false, features = ["deflate"] }
 csv = "1"
 sysinfo = { version = "0.40", default-features = false, features = ["system", "disk"] }
-ureq = { version = "3", default-features = false, features = ["json", "rustls", "platform-verifier"] }
+ureq = { version = "3", default-features = false, features = ["json"] }
 mxc-sdk = "=1.3.0"
 sha2 = "0.10"
 krilla = { version = "0.8", default-features = false, features = ["simple-text"] }
@@ -27,7 +27,12 @@ ttf-parser = "0.25"
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
+[target.'cfg(not(target_os = "macos"))'.dependencies]
+ureq = { version = "3", default-features = false, features = ["json", "rustls", "platform-verifier"] }
+
 [target.'cfg(target_os = "macos")'.dependencies]
+# The encryption of macOS itself, so the App Store needs no papers for it.
+ureq = { version = "3", default-features = false, features = ["json", "native-tls-no-default"] }
 # Uses the processor's own SHA-256, so checking a 7 GB model takes seconds.
 sha2 = { version = "0.10", features = ["asm"] }
 
