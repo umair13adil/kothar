@@ -31,6 +31,8 @@ pub struct Thread {
     /// Seconds since 1970.
     pub updated: u64,
     pub turns: Vec<Turn>,
+    /// Files that the user put back, which the model does not know yet.
+    pub undone: Vec<PathBuf>,
 }
 
 #[derive(Clone, Default, serde::Serialize, serde::Deserialize)]
@@ -61,6 +63,9 @@ pub enum Part {
         auto: bool,
     },
 }
+
+/// Shown in a turn that the user put back.
+pub const UNDONE: &str = "Undone. The files are as they were.";
 
 /// A thread in the list.
 #[derive(serde::Serialize)]
@@ -108,6 +113,11 @@ impl Turn {
             Some(s) => *s = step.clone(),
             None => self.steps.push(step.clone()),
         }
+    }
+
+    /// Whether the user put the files of this turn back.
+    pub fn undone(&self) -> bool {
+        self.parts.iter().any(|p| matches!(p, Part::Note { text } if text == UNDONE))
     }
 
     pub fn reply(&self) -> String {

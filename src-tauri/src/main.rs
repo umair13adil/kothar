@@ -524,7 +524,9 @@ fn said(turns: &[Turn], limit: usize) -> String {
     let mut size = 0;
     for t in turns.iter().rev() {
         let user = t.user.as_ref().map_or(String::new(), |u| format!("User: {u}\n"));
-        let part = format!("{user}Assistant: {}\n", t.reply());
+        // The answer would say what is in files that are not like that any more.
+        let reply = if t.undone() { "(This changed files. The user took it back, so it does not count.)".into() } else { t.reply() };
+        let part = format!("{user}Assistant: {reply}\n");
         size += part.len();
         if size > limit {
             break;
@@ -536,12 +538,14 @@ fn said(turns: &[Turn], limit: usize) -> String {
 }
 
 /// What a model that has not seen a conversation is told of it. `before` is
-/// from the chat that this one was started from.
-fn recap(before: &str, turns: &[Turn], limit: usize) -> String {
+/// from the chat that this one was started from. Apple Intelligence, the
+/// `small` one, repeats the message if it is called "the user's new message".
+fn recap(before: &str, turns: &[Turn], limit: usize, small: bool) -> String {
     let now = said(turns, limit);
     let before = if before.is_empty() { String::new() } else { format!("This is a new chat on the side of another one. This was said in the other one, for you to know:\n\n{before}\n") };
     match (before.is_empty(), now.is_empty()) {
         (true, true) => String::new(),
+        _ if small => format!("(This was said before, only for you to know:)\n\n{before}{now}\n(That is the end of it. Answer the following yourself, and do not repeat it.)\n\n"),
         (false, true) => format!("{before}\nThe user's first message in the new chat:\n\n"),
         _ => format!("{before}This is the conversation so far:\n\n{now}\nGo on with it. The user's new message:\n\n"),
     }
@@ -558,13 +562,19 @@ fn send(app: tauri::AppHandle, state: State<App>, text: Option<String>, skills: 
     let small = state.model.lock().unwrap().as_deref() == Some(apple::ID);
     let (earlier, opened, undo) = {
         let mut talk = state.talk.lock().unwrap();
+        let undone = std::mem::take(&mut talk.thread.undone);
         let earlier = if std::mem::take(&mut talk.recap) {
             let room = if small { 3_000 } else { 16_000 };
             let from = talk.thread.from.as_ref().and_then(|(id, n)| Some((threads::read(&p.threads, id).ok()?, *n)));
             let before = from.map_or(String::new(), |(t, n)| said(&t.turns[..n.min(t.turns.len())], room / 2));
-            recap(&before, &talk.thread.turns, if before.is_empty() { room } else { room / 2 })
+            recap(&before, &talk.thread.turns, if before.is_empty() { room } else { room / 2 }, small)
         } else {
             String::new()
+        };
+        let earlier = if undone.is_empty() {
+            earlier
+        } else {
+            kothar_core::undo::note(&talk.thread.folder.clone().unwrap_or_default(), &undone) + &earlier
         };
         talk.thread.turns.push(Turn { user: text.clone(), ..Default::default() });
         talk.thread.updated = threads::now();
@@ -634,9 +644,17 @@ fn stop(state: State<App>) -> Reply<()> {
 #[tauri::command(async)]
 fn undo(app: tauri::AppHandle, state: State<App>, anyway: bool) -> Reply<Restored> {
     let undo = state.talk.lock().unwrap().undo.clone();
-    let done = undo.lock().unwrap().restore(anyway).map_err(text)?;
+    let (done, files) = {
+        let mut undo = undo.lock().unwrap();
+        let files = undo.paths();
+        (undo.restore(anyway).map_err(text)?, files)
+    };
     if let Restored::Done { .. } = done {
         let mut talk = state.talk.lock().unwrap();
+        talk.thread.undone.extend(files);
+        if let Some(turn) = talk.thread.turns.last_mut() {
+            turn.parts.push(Part::Note { text: threads::UNDONE.into() });
+        }
         talk.thread.made.retain(|f| f.exists());
         talk.thread.save(&places(&app).map_err(text)?.threads).map_err(text)?;
     }
@@ -904,10 +922,14 @@ mod tests {
             t.add_text(reply);
             t
         };
-        let r = recap("", &[turn(&"old".repeat(50), "a"), turn("new", "b")], 60);
+        let r = recap("", &[turn(&"old".repeat(50), "a"), turn("new", "b")], 60, false);
         assert!(r.contains("User: new\nAssistant: b") && !r.contains("old"));
-        assert_eq!(recap("", &[], 60), "");
-        let side = recap(&said(&[turn("main", "b")], 60), &[], 60);
+        assert_eq!(recap("", &[], 60, true), "");
+        let mut undone = turn("new", "b");
+        undone.parts.push(super::Part::Note { text: super::threads::UNDONE.into() });
+        let r = recap("", &[undone], 200, true);
+        assert!(r.contains("took it back") && !r.contains("Assistant: b") && !r.contains("new message"), "{r}");
+        let side = recap(&said(&[turn("main", "b")], 60), &[], 60, false);
         assert!(side.contains("User: main") && side.contains("first message in the new chat") && !side.contains("so far"));
     }
 

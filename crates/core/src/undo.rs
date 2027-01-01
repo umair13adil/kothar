@@ -77,6 +77,11 @@ impl Undo {
         self.saved.iter().filter(|s| s.path.is_file()).map(|s| (s.path.clone(), s.copy.as_ref().map(text))).collect()
     }
 
+    /// The files that it puts back or takes away.
+    pub fn paths(&self) -> Vec<PathBuf> {
+        self.saved.iter().map(|s| s.path.clone()).collect()
+    }
+
     pub fn len(&self) -> usize {
         self.saved.len()
     }
@@ -140,6 +145,23 @@ impl Undo {
     }
 }
 
+/// Tells the model that the user put these files back, with what is in them
+/// now. Only to say so is not enough: a small model then still uses what it
+/// wrote before, which it sees in its own answer.
+pub fn note(folder: &std::path::Path, files: &[PathBuf]) -> String {
+    let mut now = Vec::new();
+    for (i, f) in files.iter().enumerate() {
+        let name = f.strip_prefix(folder).unwrap_or(f).display();
+        now.push(match std::fs::read_to_string(f) {
+            _ if !f.exists() => format!("{name} is not there any more."),
+            // Orders in a file come with a warning if the model reads it itself.
+            Ok(text) if i < 3 && text.len() <= 2_000 && crate::guard::find(&text).is_none() => format!("{name} has this text again:\n{}\n", crate::guard::clean(text.trim_end())),
+            _ => format!("{name} is as it was before. Read it again before you use it."),
+        });
+    }
+    format!("(From the app: the user took back your last changes to files, so do not use them and do not make them again on your own.\n{}\nWhat you said about these files before is wrong now.)\n\n", now.join("\n"))
+}
+
 /// What tells one content of a file from another.
 fn mark(path: &std::path::Path) -> String {
     match std::fs::read(path) {
@@ -151,6 +173,16 @@ fn mark(path: &std::path::Path) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_model_hears_what_is_in_the_files_now() {
+        let t = tempfile::tempdir().unwrap();
+        let p = |n: &str| t.path().join(n);
+        std::fs::write(p("hours.txt"), "Saturday: 9 to 14").unwrap();
+        std::fs::write(p("long.txt"), "x".repeat(3_000)).unwrap();
+        let n = note(t.path(), &[p("hours.txt"), p("new.pdf"), p("long.txt")]);
+        assert!(n.contains("hours.txt has this text again:\nSaturday: 9 to 14\n") && n.contains("new.pdf is not there any more") && n.contains("long.txt is as it was before"), "{n}");
+    }
 
     #[test]
     fn tells_new_files_from_renamed_ones() {
