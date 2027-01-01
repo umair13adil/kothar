@@ -63,8 +63,6 @@ struct Talk {
     /// Counts how often a thread was opened, to know late words of an old one.
     opened: u64,
     undo: Arc<Mutex<Undo>>,
-    /// Files that the user put back, which the model does not know yet.
-    undone: Vec<String>,
     /// Questions to the user that are open, with what they are about.
     asks: HashMap<u64, String>,
     /// The names the model knows the sources by.
@@ -305,7 +303,6 @@ fn open_thread(app: tauri::AppHandle, state: State<App>, start: Start) -> Reply<
         talk.thread.model = model.clone();
         talk.recap = !talk.thread.turns.is_empty() || talk.thread.from.is_some();
         talk.opened += 1;
-        talk.undone.clear();
         talk.asks.clear();
         talk.names = sources::named(talk.thread.folder.as_deref(), &talk.thread.sources).into_iter().map(|s| s.name).collect();
         if !start.keep {
@@ -527,8 +524,9 @@ fn said(turns: &[Turn], limit: usize) -> String {
     let mut size = 0;
     for t in turns.iter().rev() {
         let user = t.user.as_ref().map_or(String::new(), |u| format!("User: {u}\n"));
-        let undone = if t.undone() { "(The user then undid the changes to files of this answer.)\n" } else { "" };
-        let part = format!("{user}Assistant: {}\n{undone}", t.reply());
+        // The answer would say what is in files that are not like that any more.
+        let reply = if t.undone() { "(This changed files. The user took it back, so it does not count.)".into() } else { t.reply() };
+        let part = format!("{user}Assistant: {reply}\n");
         size += part.len();
         if size > limit {
             break;
@@ -564,16 +562,19 @@ fn send(app: tauri::AppHandle, state: State<App>, text: Option<String>, skills: 
     let small = state.model.lock().unwrap().as_deref() == Some(apple::ID);
     let (earlier, opened, undo) = {
         let mut talk = state.talk.lock().unwrap();
-        let undone = std::mem::take(&mut talk.undone);
+        let undone = std::mem::take(&mut talk.thread.undone);
         let earlier = if std::mem::take(&mut talk.recap) {
             let room = if small { 3_000 } else { 16_000 };
             let from = talk.thread.from.as_ref().and_then(|(id, n)| Some((threads::read(&p.threads, id).ok()?, *n)));
             let before = from.map_or(String::new(), |(t, n)| said(&t.turns[..n.min(t.turns.len())], room / 2));
             recap(&before, &talk.thread.turns, if before.is_empty() { room } else { room / 2 }, small)
-        } else if !undone.is_empty() {
-            format!("(From the app: the user undid your last changes. These files are as they were before: {}. Read a file again before you use what is in it.)\n\n", undone.join(", "))
         } else {
             String::new()
+        };
+        let earlier = if undone.is_empty() {
+            earlier
+        } else {
+            kothar_core::undo::note(&talk.thread.folder.clone().unwrap_or_default(), &undone) + &earlier
         };
         talk.thread.turns.push(Turn { user: text.clone(), ..Default::default() });
         talk.thread.updated = threads::now();
@@ -650,8 +651,7 @@ fn undo(app: tauri::AppHandle, state: State<App>, anyway: bool) -> Reply<Restore
     };
     if let Restored::Done { .. } = done {
         let mut talk = state.talk.lock().unwrap();
-        let folder = talk.thread.folder.clone().unwrap_or_default();
-        talk.undone.extend(files.iter().map(|f| f.strip_prefix(&folder).unwrap_or(f).display().to_string()));
+        talk.thread.undone.extend(files);
         if let Some(turn) = talk.thread.turns.last_mut() {
             turn.parts.push(Part::Note { text: threads::UNDONE.into() });
         }
@@ -928,7 +928,7 @@ mod tests {
         let mut undone = turn("new", "b");
         undone.parts.push(super::Part::Note { text: super::threads::UNDONE.into() });
         let r = recap("", &[undone], 200, true);
-        assert!(r.contains("undid the changes") && !r.contains("new message"), "{r}");
+        assert!(r.contains("took it back") && !r.contains("Assistant: b") && !r.contains("new message"), "{r}");
         let side = recap(&said(&[turn("main", "b")], 60), &[], 60, false);
         assert!(side.contains("User: main") && side.contains("first message in the new chat") && !side.contains("so far"));
     }

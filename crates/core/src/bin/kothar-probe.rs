@@ -8,6 +8,7 @@
 //!   kothar-probe context ENGINES MODELS MODEL [FIRST-LAST]
 //!   kothar-probe files  ENGINES MODELS MODEL [FIRST-LAST]
 //!   kothar-probe attacks ENGINES MODELS MODEL [FIRST-LAST]        (files with orders for the AI)
+//!   kothar-probe undo   ENGINES MODELS MODEL [RUNS]
 //!   kothar-probe look   ENGINES MODELS MODEL FILE [QUESTION...]
 //!   kothar-probe ask    ENGINES MODELS MODEL FOLDER QUESTION...   (allows no changes)
 
@@ -50,6 +51,8 @@ fn main() -> Result<()> {
         ["files", engines, models, model, range] => {
             check_tasks(engines.as_ref(), models.as_ref(), model, part(&FILE_TASKS, range)?, Some(""))
         }
+        ["undo", engines, models, model] => check_undo(engines.as_ref(), models.as_ref(), model, 3),
+        ["undo", engines, models, model, runs] => check_undo(engines.as_ref(), models.as_ref(), model, runs.parse()?),
         ["look", engines, models, model, added, ref questions @ ..] => look(engines.as_ref(), models.as_ref(), model, added.as_ref(), questions),
         ["context", engines, models, model] => check_context(engines.as_ref(), models.as_ref(), model, &CHATS, allow),
         ["context", engines, models, model, range] => check_context(engines.as_ref(), models.as_ref(), model, part(&CHATS, range)?, allow),
@@ -336,9 +339,13 @@ fn allow(proposal: &Proposal) -> bool {
     !matches!(proposal, Proposal::Command { internet: true, .. })
 }
 
-fn turn((agent, rx): &Talk, skills: &[Skill], prompt: &str, limit: Duration, allow: impl Fn(&Proposal) -> bool) -> Result<Run> {
-    let (worker, skills, prompt) = (Arc::clone(agent), skills.to_vec(), prompt.to_owned());
-    let done = std::thread::spawn(move || worker.prompt("", &skills, &prompt));
+fn turn(talk: &Talk, skills: &[Skill], prompt: &str, limit: Duration, allow: impl Fn(&Proposal) -> bool) -> Result<Run> {
+    turn_after(talk, "", skills, prompt, limit, allow)
+}
+
+fn turn_after((agent, rx): &Talk, earlier: &str, skills: &[Skill], prompt: &str, limit: Duration, allow: impl Fn(&Proposal) -> bool) -> Result<Run> {
+    let (worker, earlier, skills, prompt) = (Arc::clone(agent), earlier.to_owned(), skills.to_vec(), prompt.to_owned());
+    let done = std::thread::spawn(move || worker.prompt(&earlier, &skills, &prompt));
     let mut run = Run { text: String::new(), asked: 0, tools: vec![] };
     let end = Instant::now() + limit;
     while !done.is_finished() {
@@ -396,6 +403,31 @@ fn check_edit(engines: &Path, models: &Path, model: &str) -> Result<()> {
     let after = std::fs::read_to_string(&file)?;
     ensure!(after.trim() == "Shopping\n- milk\n- eggs", "wrong result: {after:?}");
     println!("ok   one approved edit fixed the file ({:?})", run.tools);
+    Ok(())
+}
+
+/// After an undo the model must work with the file as it is, not as it left it.
+fn check_undo(engines: &Path, models: &Path, model: &str, runs: usize) -> Result<()> {
+    let server = start_server(engines, models)?;
+    server.load(model)?;
+    let limit = Duration::from_secs(400);
+    let start = "Honey stall\n\nMonday: 9:00 to 17:00\nFriday: 9:00 to 17:00\nSaturday: 9:00 to 14:00\n";
+    let mut good = 0;
+    for i in 1..=runs {
+        let dir = fresh_folder("undo")?;
+        let file = dir.join("hours.txt");
+        std::fs::write(&file, start)?;
+        let chat = start_agent(engines, &server, model, &dir)?;
+        let first = turn(&chat, &[], "In hours.txt change the closing time on Saturday from 14:00 to 16:00.", limit, allow)?;
+        ensure!(std::fs::read_to_string(&file)?.contains("16:00"), "no change to undo: {}", first.text);
+        std::fs::write(&file, start)?;
+        let run = turn_after(&chat, &kothar_core::undo::note(&dir, &[file]), &[], "Make a PDF named Opening hours.pdf from hours.txt.", limit, allow)?;
+        let pdf = documents::text(&dir.join("Opening hours.pdf")).unwrap_or_default();
+        let ok = pdf.contains("14:00") && !pdf.contains("16:00");
+        good += usize::from(ok);
+        println!("{} {i} tools {:?}\n        said {:?}\n        pdf {pdf:?}", if ok { "pass" } else { "FAIL" }, run.tools, run.text);
+    }
+    println!("RESULT {model}: {good} of {runs}");
     Ok(())
 }
 

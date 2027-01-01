@@ -31,6 +31,8 @@ pub struct Thread {
     /// Seconds since 1970.
     pub updated: u64,
     pub turns: Vec<Turn>,
+    /// Files that the user put back, which the model does not know yet.
+    pub undone: Vec<PathBuf>,
 }
 
 #[derive(Clone, Default, serde::Serialize, serde::Deserialize)]
