@@ -149,7 +149,18 @@ pub fn all(own: &Path) -> Vec<Skill> {
         .collect();
     out.sort_by(|a, b| a.title.cmp(&b.title));
     out.extend(GALLERY.iter().map(|t| parse(t, false).expect("a good gallery skill")));
+    if crate::edition::store() {
+        out = without_commands(out);
+    }
     out
+}
+
+/// For the App Store edition: a skill of the gallery that has to run something
+/// is not there, and one of the user's works without.
+fn without_commands(mut all: Vec<Skill>) -> Vec<Skill> {
+    all.retain(|s| s.own || !s.access.commands);
+    all.iter_mut().for_each(|s| s.access.commands = false);
+    all
 }
 
 /// The skills with these ids. One that was removed meanwhile is left out.
@@ -320,7 +331,9 @@ pub struct Found {
 pub fn look(from: &str) -> Result<Found> {
     let from = from.trim();
     ensure!(!from.is_empty(), "Paste a link to a skill, or choose its folder.");
-    let (file, others) = if from.contains("://") || from.starts_with("github.com/") {
+    let link = from.contains("://") || from.starts_with("github.com/");
+    ensure!(!link || !crate::edition::store(), "This edition of Kothar takes no links. Download the skill in your browser and choose its folder.");
+    let (file, others) = if link {
         (get(&raw_link(from)?)?, 0)
     } else {
         let path = PathBuf::from(from);
@@ -475,7 +488,7 @@ fn get(url: &str) -> Result<String> {
             .user_agent(concat!("Kothar/", env!("CARGO_PKG_VERSION")))
             .timeout_global(Some(Duration::from_secs(20)))
             .max_redirects(0)
-            .tls_config(ureq::tls::TlsConfig::builder().root_certs(ureq::tls::RootCerts::PlatformVerifier).build())
+            .tls_config(crate::download::tls())
             .build(),
     );
     let mut reply = match http.get(url).call() {
@@ -553,6 +566,12 @@ mod tests {
         assert!(remove(&own, "own-../from").is_err() && remove(&own, "invoice-sorter").is_err());
         remove(&own, &id).unwrap();
         assert_eq!(all(&own).len(), GALLERY.len());
+    }
+
+    #[test]
+    fn the_app_store_edition_has_no_commands() {
+        let all = without_commands(all(Path::new("")));
+        assert!(all.len() >= 10 && all.iter().all(|s| !s.access.commands) && !all.iter().any(|s| s.id == "test-fixer"));
     }
 
     #[test]

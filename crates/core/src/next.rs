@@ -68,11 +68,7 @@ pub fn ask(at: &Endpoint, model: &str, question: &str, answer: &str, asked: &[St
         cut(question, 600),
         cut(answer, 3_500)
     );
-    let http = ureq::Agent::new_with_config(ureq::Agent::config_builder().proxy(None).timeout_global(Some(Duration::from_secs(40))).build());
-    let mut got = http
-        .post(format!("{}/chat/completions", at.base_url))
-        .header("Authorization", format!("Bearer {}", at.key))
-        .send_json(json!({
+    let got = at.post("/chat/completions", &json!({
             "model": model, "temperature": 0.4, "max_tokens": 200,
             "messages": [{ "role": "user", "content": text }],
             "response_format": { "type": "json_schema", "json_schema": { "name": "next", "strict": true, "schema": {
@@ -80,8 +76,7 @@ pub fn ask(at: &Endpoint, model: &str, question: &str, answer: &str, asked: &[St
                 // Without the mark at the end, small models write headlines.
                 "properties": { "question": { "type": "string", "pattern": ASKS }, "other_question": { "type": "string", "pattern": ASKS }, "request": { "type": "string" } },
             } } },
-        }))?;
-    let got: Value = got.body_mut().read_json()?;
+        }), Duration::from_secs(40))?;
     let list = got["choices"][0]["message"]["content"].as_str().context("no answer")?;
     let list: Value = serde_json::from_str(list)?;
     let list = ["question", "other_question", "request"].iter().filter_map(|k| list[k].as_str().map(str::to_owned)).collect();

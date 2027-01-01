@@ -75,10 +75,21 @@ const calm = () => Object.values(pages).forEach((id) => $(id).replaceChildren())
 
 async function look() {
   setup = await invoke("setup");
+  document.body.classList.toggle("is-store", setup.store);
+  if (setup.store) storeEdition();
   drawWelcome();
   drawModels();
   drawPicker();
   drawFolders();
+}
+
+/** The App Store edition has no commands and no links to skills. */
+function storeEdition() {
+  document.querySelector('#write-access option[value="read change commands"]')?.remove();
+  $("skill-from").placeholder = "";
+  $("skill-own").textContent = "Add from a folder";
+  modes.auto[1] = "Changes files in the project folder by itself, and you can undo.";
+  modes.write[1] = "Shows you each change, and asks first.";
 }
 
 function drawFolders() {

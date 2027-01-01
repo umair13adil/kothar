@@ -230,6 +230,8 @@ When the user asks a question
 Paths are relative to the folder. A path that starts with @ is something the user added for reading only.
 ";
 
+const NO_COMMANDS: &str = "You cannot run commands or programs, and you cannot install anything. If the user wants that, say so and give them the line to run in Terminal.\n";
+
 const READ_PROMPT: &str = "\
 You are Kothar, an assistant on the user's own computer. The user added files or folders to this chat, and you can read them with tools. Their names start with @.
 
@@ -309,6 +311,7 @@ impl Agent {
             crate::project::read_ahead(folder);
         }
         let prompt = if works { project_prompt(&root) } else if cfg.tools { format!("{READ_PROMPT}- {RULE}\n") } else { CHAT_PROMPT.into() };
+        let prompt = if crate::edition::store() { format!("{prompt}\n{NO_COMMANDS}") } else { prompt };
         // The app's own text has none, so these are from the files in the overview.
         let (prompt, orders) = if works { keep_out(&prompt, "the project folder") } else { (prompt, Vec::new()) };
         forget(&cfg.home);
@@ -359,6 +362,9 @@ impl Agent {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(log);
+        if let Some(s) = &cfg.endpoint.socket {
+            cmd.env("KOTHAR_SOCKET", s);
+        }
         hide_console(&mut cmd);
         let mut child = cmd
             .spawn()
@@ -379,7 +385,7 @@ impl Agent {
             before: Default::default(),
             turn: Default::default(),
             program: Mutex::new(None),
-            access: Mutex::new(Access::ALL),
+            access: Mutex::new(Access { commands: !crate::edition::store(), ..Access::ALL }),
             orders: Mutex::new((orders, 0)),
             wants: AtomicBool::new(false),
             said: Default::default(),
@@ -435,7 +441,8 @@ impl Agent {
     fn work(&self, earlier: &str, on: &[Skill], asked: &str) -> Result<()> {
         let reach = &self.shared.reach;
         let mode = *self.shared.mode.lock().unwrap();
-        let by_skills = skills::access(on, asked);
+        let mut by_skills = skills::access(on, asked);
+        by_skills.commands &= !crate::edition::store();
         *self.shared.access.lock().unwrap() = by_skills;
         // What the model is told follows the mode at the start. What it may do
         // is looked up again for each tool.
@@ -666,7 +673,7 @@ impl Agent {
                 // It says that it wrote summary.md, and wrote something else.
                 let words = asked.split(|c: char| c.is_whitespace() || "\"'`,;:()".contains(c)).map(|w| w.trim_end_matches(['.', '?', '!']));
                 let new = words.filter(|w| w.rsplit_once('.').is_some_and(|(a, e)| !a.is_empty() && crate::formats::known(e).is_some()));
-                if let Some(name) = new.last().filter(|n| reach.find(n).is_ok_and(|p| !p.exists())) {
+                if let Some(name) = new.last().filter(|n| !made(n, &changed) && reach.find(n).is_ok_and(|p| !p.exists())) {
                     out.push(crate::code::Gap { says: format!("the user asked for the file {name}, and it is not there"), at: root.join(name) });
                 }
             }
@@ -727,7 +734,7 @@ impl Agent {
         steps.checked(&title, true, "Counts the changes that were made with undo. What a command did is not counted.");
         let open = gaps();
         if !open.is_empty() {
-            let note = format!("This is not complete yet. {}. Ask for it, or use a larger model.", open.iter().map(|g| g.says.as_str()).collect::<Vec<_>>().join(". "));
+            let note = format!("This is not complete yet. {}. Ask for it, or use a larger model.", open.iter().map(|g| to_user(&g.says)).collect::<Vec<_>>().join(". "));
             (self.shared.on_event)(Event::Note { text: note });
         } else if nothing(tool) {
             let note = if files == 0 {
@@ -1212,6 +1219,20 @@ pub(crate) fn with_skills(earlier: &str, brief: &[(String, String)], asked: &str
 }
 
 /// A tool call in a few words.
+/// Whether a file with a name that ends like this was made. Of "Opening
+/// hours.pdf" only "hours.pdf" is seen in a message.
+fn made(end: &str, changed: &[(PathBuf, Option<String>)]) -> bool {
+    let end = format!(" {}", end.to_lowercase());
+    changed.iter().any(|(p, _)| p.file_name().is_some_and(|f| f.to_string_lossy().to_lowercase().ends_with(&end)))
+}
+
+/// What a gap says to the model, for the user.
+fn to_user(says: &str) -> String {
+    let says = says.replace("The user", "You").replace("the user", "you");
+    let mut c = says.chars();
+    c.next().map(|f| f.to_uppercase().chain(c).collect()).unwrap_or_default()
+}
+
 fn title(tool: &str, args: &Value) -> String {
     let get = |name: &str| args[name].as_str().unwrap_or("").to_owned();
     match tool.strip_prefix("kothar__").unwrap_or(tool) {
@@ -1237,6 +1258,13 @@ fn describe(e: &Value) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn finds_a_file_with_spaces_in_its_name() {
+        let changed = [(PathBuf::from("/p/Opening hours.pdf"), None)];
+        assert!(made("hours.pdf", &changed) && !made("ours.pdf", &changed) && !made("menu.pdf", &changed));
+        assert_eq!(to_user("the user asked for the file a.pdf"), "You asked for the file a.pdf");
+    }
 
     #[test]
     fn knows_a_change_that_the_user_did_not_name() {
